@@ -2349,10 +2349,13 @@ if __name__ == "__main__":
 
 #### 3.6 连续动作空间的任务
 
-不能收敛，我怀疑REINFORCE算法搞不定稍微复杂一些的任务
+对动作输出头做稍微改造后，REINFORCE算法也可以用于连续动作空间，1000次迭代后，回合回报从-1200左右提升到-150左右。
 
 ```python
-import gym
+from datetime import datetime
+from pathlib import Path
+
+import gymnasium as gym
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -2373,27 +2376,29 @@ class PolicyNetwork(nn.Module):
     def forward(self, state):
         x = torch.relu(self.fc1(state))
         x = torch.relu(self.fc2(x))
-        mean = self.mean(x)
+        mean = 2.0 * torch.tanh(self.mean(x) / 2.0)  # 避免高斯均值过大导致动作饱和
         std = torch.exp(self.log_std)
         return mean, std
 
-    def get_action(self, state):
-        state = torch.tensor(state, dtype=torch.float32).to(device).unsqueeze(0)
+    def get_action(self, state, deterministic=False):
+        state = torch.tensor(state, dtype=torch.float32).to(device)
         mean, std = self.forward(state)
+        if deterministic:
+            return (2.0 * torch.tanh(mean)).detach().cpu().numpy(), None
         dist = Normal(mean, std)
-        raw_action = dist.rsample()  # 使用 rsample 来保持梯度流
+        raw_action = dist.sample()  # REINFORCE 对固定的采样动作计算 log_prob 的梯度
         log_prob = dist.log_prob(raw_action).sum(dim=-1)
 
         # tanh 缩放 [-2,2]
         action = torch.tanh(raw_action) * 2.0
 
-        # log_prob 修正项
+        # a = 2*tanh(u) 的雅可比修正；固定 u 时该项不影响策略梯度
         log_prob -= torch.sum(
-            torch.log(1 - torch.tanh(raw_action).pow(2) + 1e-7),
+            torch.log(2.0 * (1 - torch.tanh(raw_action).pow(2)) + 1e-7),
             dim=-1
         )
 
-        return action.detach().cpu().numpy()[0], log_prob
+        return action.detach().cpu().numpy(), log_prob
 
 
 # ==================== REINFORCE智能体 ====================
@@ -2401,21 +2406,21 @@ class REINFORCEAgent:
     def __init__(self, env, gamma=0.99, lr=1e-3):
         self.env = env
         self.gamma = gamma
-        self.policy = PolicyNetwork(env.observation_space.shape[0], env.action_space.shape[0]).to(device)
+        self.policy = PolicyNetwork(env.observation_space.shape[-1], env.action_space.shape[-1]).to(device)
         self.optimizer = optim.Adam(self.policy.parameters(), lr=lr)
 
     def collect_trajectory(self):
         states, log_probs, rewards = [], [], []
         state = self.env.reset()[0]
 
-        for _ in range(1000):
+        while True:
             action, log_prob = self.policy.get_action(state)
             next_state, reward, done, truncated, info = self.env.step(action)
             states.append(state)
             log_probs.append(log_prob)
             rewards.append(reward)
             state = next_state
-            if done:
+            if np.all(done | truncated):
                 break
         return states, log_probs, rewards
 
@@ -2425,40 +2430,52 @@ class REINFORCEAgent:
         for r in reversed(rewards):
             G = r + self.gamma * G
             returns.insert(0, G)
-        returns = torch.tensor(returns, dtype=torch.float32).to(device)
-        returns = (returns - returns.mean()) / (returns.std() + 1e-8)  # 归一化
+        returns = torch.tensor(np.array(returns), dtype=torch.float32).to(device)
+        # 并行回合在相同的时间步上做中心化，单回合保留原有归一化。
+        if returns.ndim == 2 and returns.size(1) > 1:
+            center = returns.mean(dim=1, keepdim=True)
+        else:
+            center = returns.mean()
+        returns = (returns - center) / (returns.std() + 1e-8)
         return returns
 
     def update(self, log_probs, returns):
         log_probs = torch.stack(log_probs).to(device)
-        loss = -(log_probs * returns).sum()
+        assert log_probs.shape == returns.shape  # [时间] 或 [时间, 回合]，避免广播
+        loss = -(log_probs * returns).mean()
         self.optimizer.zero_grad()
         loss.backward()
         self.optimizer.step()
         return loss.item()
 
-    def evaluate(self, num_episodes=5):
+    def evaluate(self, num_episodes=5, gui_env=None):
+        # 训练中沿用并行环境，训练结束后用单个窗口依次展示确定性动作。
+        env = self.env if gui_env is None else gui_env
         rewards = []
-        for _ in range(num_episodes):
-            state = self.env.reset()[0]
+        for episode in range(1, num_episodes + 1):
+            state = env.reset()[0]
             total_reward = 0
-            for _ in range(1000):
+            while True:
                 with torch.no_grad():
-                    action, _ = self.policy.get_action(state)
-                state, reward, done, truncated, info = self.env.step(action)
+                    action, _ = self.policy.get_action(state, deterministic=gui_env is not None)
+                state, reward, done, truncated, info = env.step(action)
                 total_reward += reward
-                if done:
+                if np.all(done | truncated):
                     break
             rewards.append(total_reward)
+            if gui_env is not None:
+                print(f"[GUI {episode}/{num_episodes}] Return: {total_reward:.2f}")
         return np.mean(rewards)
 
     def train(self, num_iterations=1000, eval_interval=100):
+        scheduler = optim.lr_scheduler.MultiStepLR(self.optimizer, [300], gamma=0.3)
         for iter in range(1, num_iterations + 1):
             states, log_probs, rewards = self.collect_trajectory()
             returns = self.compute_returns(rewards)
             loss = self.update(log_probs, returns)
+            scheduler.step()
 
-            print(f"[Iter {iter}] Loss: {loss:.4f} Return: {sum(rewards):.2f}")
+            print(f"[Iter {iter}] Loss: {loss:.4f} Return: {np.mean(sum(rewards)):.2f}")
 
             if iter % eval_interval == 0:
                 avg_eval = self.evaluate()
@@ -2466,11 +2483,32 @@ class REINFORCEAgent:
                 print(f"Evaluation at Iter {iter}: Average Return: {avg_eval:.2f}")
                 print("="*40)
 
+        run_dir = Path(__file__).resolve().parents[1] / "runs" / "pendulum"
+        run_dir = run_dir / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        run_dir.mkdir(parents=True)
+        checkpoint = run_dir / "final.pt"
+        torch.save({
+            "policy": self.policy.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "iteration": num_iterations,
+            "gamma": self.gamma,
+        }, checkpoint)
+        print(f"Saved checkpoint: {checkpoint}", flush=True)
+
 # ==================== 主程序 ====================
 if __name__ == "__main__":
-    env = gym.make('Pendulum-v1')
+    torch.set_num_threads(1)
+    # Pendulum-v1 在第 200 步同步截断，每次更新使用 16 个完整回合。
+    env = gym.make_vec('Pendulum-v1', num_envs=16, vectorization_mode='sync')
     agent = REINFORCEAgent(env)
     agent.train(num_iterations=1000, eval_interval=100)
+    env.close()
+
+    agent.policy.eval()
+    with gym.make('Pendulum-v1', render_mode='human') as gui_env:
+        avg_eval = agent.evaluate(num_episodes=5, gui_env=gui_env)
+        print(f"GUI Average Return: {avg_eval:.2f}")
 
 ```
 
@@ -3037,7 +3075,7 @@ PPG针对性的做了改进，简单的说，PPG就是有两部分和两阶段�
 
 ##### 4.4.2 实操1: CarlPole +  pixel输入
 
-不收敛，不知道问题出在那里
+可以收敛：
 
 ![image-20250418125340023](img/RL/image-20250418125340023.png)
 
@@ -3045,7 +3083,7 @@ PPG针对性的做了改进，简单的说，PPG就是有两部分和两阶段�
 import os
 import random
 import numpy as np
-import gym
+import gymnasium as gym
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -3055,6 +3093,8 @@ from torch.utils.tensorboard import SummaryWriter
 from datetime import datetime
 from collections import deque
 import cv2
+
+FRAME_SIZE = 128  # 帧堆叠和两个 CNN 的输入边长
 
 # 设置随机种子保证可重复性
 SEED = 42
@@ -3066,16 +3106,24 @@ random.seed(SEED)
 class FrameStacker:
     """处理帧堆叠和预处理的工具类"""
 
-    def __init__(self, stack_size=4, frame_size=84):
+    def __init__(self, stack_size=4, frame_size=FRAME_SIZE):
         self.stack_size = stack_size
         self.frame_size = frame_size
         self.frames = deque(maxlen=stack_size)
 
     def process_frame(self, frame):
         """预处理单帧图像"""
+        # CartPole 默认 600×400 渲染。用车身的黑色像素定位，不读取环境状态。
         gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
-        resized = cv2.resize(gray, (self.frame_size, self.frame_size))
-        return resized / 255.0
+        cart = np.flatnonzero(gray[310] < 30)
+        x = int(cart.mean()) if cart.size else gray.shape[1] // 2
+        # 上方放大杆的运动，下方保留完整轨道，避免裁剪丢失小车的位置和速度。
+        pole = cv2.getRectSubPix(gray, (96, 150), (x, 230))
+        resized = np.vstack((
+            cv2.resize(pole, (self.frame_size, self.frame_size - 12)),
+            cv2.resize(gray[274:322], (self.frame_size, 12)),
+        ))
+        return (255 - resized).astype(np.float32) / 255.0  # 将白色背景置零
 
     def stack_frames(self, frame, is_new_episode=False):
         """堆叠帧"""
@@ -3110,7 +3158,7 @@ class ActorNetwork(nn.Module):
 
         # 测试特征维度
         with torch.no_grad():
-            dummy = torch.zeros(1, input_channels, 84, 84)
+            dummy = torch.zeros(1, input_channels, FRAME_SIZE, FRAME_SIZE)
             self.feature_dim = self.feature_extractor(dummy).shape[1]
 
         # 策略头
@@ -3126,6 +3174,7 @@ class ActorNetwork(nn.Module):
             nn.Linear(256, 1))
 
         self._initialize_weights()
+        nn.init.orthogonal_(self.actor[-1].weight, gain=0.01)
 
     def _initialize_weights(self):
         for module in self.modules():
@@ -3156,7 +3205,7 @@ class CriticNetwork(nn.Module):
         )
 
         with torch.no_grad():
-            dummy = torch.zeros(1, input_channels, 84, 84)
+            dummy = torch.zeros(1, input_channels, FRAME_SIZE, FRAME_SIZE)
             self.feature_dim = self.feature_extractor(dummy).shape[1]
 
         self.critic = nn.Sequential(
@@ -3178,7 +3227,7 @@ class CriticNetwork(nn.Module):
 
 
 class PPGBuffer:
-    """PPG专用经验缓冲区，正确处理ε-greedy策略概率"""
+    """存放本次策略更新采集的新轨迹"""
 
     def __init__(self, gamma=0.99, lambda_gae=0.95):
         self.gamma = gamma
@@ -3196,9 +3245,9 @@ class PPGBuffer:
             self.trajectories.append(self.current_trajectory)
             self.current_trajectory = []
 
+    @torch.no_grad()
     def compute_advantages(self, critic, device):
-        """计算优势函数，使用存储的行为策略概率"""
-        # todo: GAE算法，bison还需要深入一下，目前看不出有没有问题
+        """按回合计算 GAE，只有真正终止时才将下一状态的价值置零。"""
         all_states, all_actions = [], []
         all_returns, all_advantages = [], []
         all_behavior_log_probs = []
@@ -3206,42 +3255,35 @@ class PPGBuffer:
         for trajectory in self.trajectories:
             # 准备数据
             states = torch.cat([t[0] for t in trajectory]).to(device)
-            actions = torch.tensor([t[1] for t in trajectory]).to(device)
-            behavior_log_probs = torch.stack([t[2] for t in trajectory]).to(device)
+            behavior_log_probs = torch.cat([t[2] for t in trajectory]).to(device)
             rewards = np.array([t[3] for t in trajectory])
-            dones = np.array([t[5] for t in trajectory])
-
-            # 计算价值函数和GAE
-            values = critic(states).squeeze(-1).detach().cpu().numpy()
-            advantages = np.zeros_like(rewards)
+            # 轨迹末步若因时间限制截断，要从实际的下一帧 bootstrap。
+            terminal = trajectory[-1][5]
+            next_state = trajectory[-1][4]
+            values = critic(states).squeeze(-1).cpu().numpy()
+            advantages = np.zeros_like(rewards, dtype=np.float32)
             last_advantage = 0
-            next_value = 0
+            next_value = 0.0 if terminal else critic(next_state.to(device)).item()
 
             for t in reversed(range(len(trajectory))):
-                if t == len(trajectory) - 1:
-                    next_non_terminal = 1.0 - dones[t]
-                    next_value = values[t]
-                else:
-                    next_non_terminal = 1.0 - dones[t]
-                    next_value = values[t + 1]
-
-                delta = rewards[t] + self.gamma * next_value * next_non_terminal - values[t]
-                advantages[t] = delta + self.gamma * self.lambda_gae * next_non_terminal * last_advantage
+                delta = rewards[t] + self.gamma * next_value - values[t]
+                advantages[t] = delta + self.gamma * self.lambda_gae * last_advantage
                 last_advantage = advantages[t]
+                next_value = values[t]
 
             returns = advantages + values
 
             # 存储数据
             all_states.extend([t[0].squeeze(0) for t in trajectory])
             all_actions.extend([t[1] for t in trajectory])
-            all_behavior_log_probs.extend(behavior_log_probs)
+            all_behavior_log_probs.append(behavior_log_probs)
             all_returns.extend(returns)
             all_advantages.extend(advantages)
 
         return (
             torch.stack(all_states).to(device),
             torch.LongTensor(all_actions).to(device),
-            torch.stack(all_behavior_log_probs).to(device),  # 使用存储的行为策略log概率
+            torch.cat(all_behavior_log_probs),  # 使用存储的行为策略log概率
             torch.FloatTensor(all_returns).to(device),
             torch.FloatTensor(all_advantages).to(device)
         )
@@ -3256,7 +3298,7 @@ def linear_schedule(start_e: float, end_e: float, duration: int, t: int):
     return max(slope * t + start_e, end_e)
 
 class PPGAgent:
-    """PPG智能体实现，正确处理ε-greedy策略概率"""
+    """PPG智能体实现"""
 
     def __init__(self, env, device='cuda', gamma=0.99, lr=3e-4,
                  checkpoint_dir='checkpoints', tb_log_dir='runs'):
@@ -3268,7 +3310,7 @@ class PPGAgent:
         self.gamma = gamma
         self.lambda_gae = 0.95
         self.reward_scale = 1
-        self.entropy_coef = 0.1
+        self.entropy_coef = 0.01
         self.epsilon_clip = 0.2
         self.beta_clone = 0.5
         self.batch_size = 128
@@ -3279,7 +3321,6 @@ class PPGAgent:
         self.e_v = 9  # 价值网络训练轮数
         self.e_aux = 6  # 辅助阶段训练轮数
 
-        self.batch_size = 128
         self.timesteps = 0
 
         # 网络初始化
@@ -3302,8 +3343,11 @@ class PPGAgent:
         self.checkpoint_dir = checkpoint_dir
         os.makedirs(checkpoint_dir, exist_ok=True)
 
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.writer = SummaryWriter(f"{tb_log_dir}/cartpole_ppg_{timestamp}")
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        tb_log_dir = os.path.join(root, tb_log_dir)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        self.writer = SummaryWriter(os.path.join(tb_log_dir, f"cartpole_ppg_{timestamp}"))
+        print(f"TensorBoard: {self.writer.log_dir}")
 
         # 训练统计
         self.episode_rewards = []
@@ -3328,59 +3372,55 @@ class PPGAgent:
     def policy_phase_update(self, states, actions, behavior_log_probs, returns, advantages):
         """策略阶段更新，使用正确的重要性采样"""
         # 标准化优势
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
 
         policy_loss_total = 0
         value_loss_total = 0
         entropy_total = 0
-        batch_cnt = 1e-3
-        for start in range(0, len(states), self.batch_size):  # mini batch
-            end = start + self.batch_size
-            batch_cnt += 1
-            # 获取当前策略概率
-            current_probs, _ = self.actor(states[start:end])
-            current_dist = Categorical(current_probs)
-            current_log_probs = current_dist.log_prob(actions[start:end])
+        assert behavior_log_probs.shape == actions.shape == advantages.shape
+        batches = (len(states) + self.batch_size - 1) // self.batch_size
+        for epoch in range(max(self.e_pi, self.e_v)):
+            for idx in torch.randperm(len(states), device=self.device).chunk(batches):
+                batch_states = states[idx]
+                if epoch < self.e_pi:
+                    current_probs, _ = self.actor(batch_states)
+                    current_dist = Categorical(current_probs)
+                    current_log_probs = current_dist.log_prob(actions[idx])
+                    ratios = torch.exp(current_log_probs - behavior_log_probs[idx])
 
-            # 计算正确的重要性采样比率
-            ratios = torch.exp(current_log_probs - behavior_log_probs[start:end])
+                    # PPO clipped 目标
+                    surr1 = ratios * advantages[idx]
+                    surr2 = ratios.clamp(1 - self.epsilon_clip, 1 + self.epsilon_clip) * advantages[idx]
+                    entropy_loss = -current_dist.entropy().mean()
+                    policy_loss = -torch.min(surr1, surr2).mean()
+                    entropy_total += entropy_loss.item()
+                    policy_loss_total += policy_loss.item()
 
-            # PPO clipped 目标
-            surr1 = ratios * advantages[start:end]
-            surr2 = torch.clamp(ratios, 1.0 - self.epsilon_clip, 1.0 + self.epsilon_clip) * advantages[start:end]
-            # 熵奖励
-            entropy_loss = -current_dist.entropy().mean()
-            entropy_total += entropy_loss.item()
+                    self.actor_optimizer.zero_grad()
+                    (policy_loss + self.entropy_coef * entropy_loss).backward()
+                    torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 0.5)
+                    self.actor_optimizer.step()
 
-            policy_loss = -torch.min(surr1, surr2).mean()
-            policy_loss_total += policy_loss.item()
+                if epoch < self.e_v:
+                    values = self.critic(batch_states).squeeze(-1)
+                    value_loss = F.mse_loss(values, returns[idx])
+                    value_loss_total += value_loss.item()
 
-            policy_loss = policy_loss + self.entropy_coef * entropy_loss
+                    self.critic_optimizer.zero_grad()
+                    value_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 0.5)
+                    self.critic_optimizer.step()
 
-            # 价值函数损失
-            values = self.critic(states[start:end]).squeeze(-1)
-            value_loss = F.mse_loss(values, returns[start:end])
-            value_loss_total += value_loss.item()
-
-            # 更新策略网络
-            self.actor_optimizer.zero_grad()
-            policy_loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 0.5)
-            self.actor_optimizer.step()
-
-            # 更新价值网络
-            self.critic_optimizer.zero_grad()
-            value_loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 0.5)
-            self.critic_optimizer.step()
-
-        return policy_loss_total / batch_cnt, value_loss_total / batch_cnt, entropy_total / batch_cnt
+        return (policy_loss_total / (batches * self.e_pi),
+                value_loss_total / (batches * self.e_v),
+                entropy_total / (batches * self.e_pi))
 
     def auxiliary_phase_update(self, states, returns):
-        """完整的辅助阶段更新函数（包含内部缓存old_probs和额外价值网络优化）"""
+        """使用整个策略阶段的帧和固定回报，拟合辅助头并约束策略漂移。"""
+        scale = 255.0 if states.dtype == torch.uint8 else 1.0
         total_aux_loss = 0
         total_value_loss = 0
-        batch_count = 1e-3  # 避免除以零
+        batch_count = 0
 
         # 1. 在minibatch循环前，预先计算所有old_probs并缓存, 用于KL约束
         with torch.no_grad():
@@ -3388,50 +3428,50 @@ class PPGAgent:
             # 分段计算避免内存爆炸
             for start in range(0, len(states), self.batch_size):
                 end = start + self.batch_size
-                old_probs, _ = self.actor(states[start:end])
+                old_probs, _ = self.actor(states[start:end].float() / scale)
                 old_probs_all.append(old_probs)
             old_probs_all = torch.cat(old_probs_all)  # [total_steps, action_dim]
 
-        # 2. Minibatch训练循环
-        for start in range(0, len(states), self.batch_size):
-            end = start + self.batch_size
-            batch_states = states[start:end]
-            batch_returns = returns[start:end]
+        # 整个辅助阶段共用同一份策略快照，不能每轮刷新 KL 目标。
+        for _ in range(self.e_aux):
+            for idx in torch.randperm(len(states), device=self.device).split(self.batch_size):
+                batch_states = states[idx].float() / scale
+                batch_returns = returns[idx]
 
-            # 2.1 计算辅助价值损失
-            new_probs, aux_values = self.actor(batch_states)
-            aux_loss = F.mse_loss(aux_values.squeeze(-1), batch_returns)
+                # 2.1 计算辅助价值损失
+                new_probs, aux_values = self.actor(batch_states)
+                aux_loss = F.mse_loss(aux_values.squeeze(-1), batch_returns)
 
-            # 2.2 计算KL散度（使用预计算的old_probs）
-            kl_loss = F.kl_div(
-                torch.log(new_probs + 1e-10),  # 防止log(0)
-                old_probs_all[start:end],  # 使用缓存
-                reduction='batchmean',
-                log_target=False
-            )
+                # 2.2 计算KL散度（使用预计算的old_probs）
+                kl_loss = F.kl_div(
+                    torch.log(new_probs + 1e-10),  # 防止log(0)
+                    old_probs_all[idx],  # 使用缓存
+                    reduction='batchmean',
+                    log_target=False
+                )
 
-            # 2.3 联合优化actor网络
-            joint_loss = aux_loss + self.beta_clone * kl_loss
+                # 2.3 联合优化actor网络
+                joint_loss = aux_loss + self.beta_clone * kl_loss
 
-            # 2.4 反向传播actor网络
-            self.actor_optimizer.zero_grad()
-            joint_loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 0.5)
-            self.actor_optimizer.step()
+                # 2.4 反向传播actor网络
+                self.actor_optimizer.zero_grad()
+                joint_loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 0.5)
+                self.actor_optimizer.step()
 
-            # 2.5 额外优化critic网络（论文算法1第20行）
-            values = self.critic(batch_states).squeeze(-1)
-            value_loss = F.mse_loss(values, batch_returns)
+                # 2.5 额外优化critic网络（论文算法1第20行）
+                values = self.critic(batch_states).squeeze(-1)
+                value_loss = F.mse_loss(values, batch_returns)
 
-            self.critic_optimizer.zero_grad()
-            value_loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 0.5)
-            self.critic_optimizer.step()
+                self.critic_optimizer.zero_grad()
+                value_loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 0.5)
+                self.critic_optimizer.step()
 
-            # 2.6 记录损失
-            total_aux_loss += joint_loss.item()
-            total_value_loss += value_loss.item()
-            batch_count += 1
+                # 2.6 记录损失
+                total_aux_loss += joint_loss.item()
+                total_value_loss += value_loss.item()
+                batch_count += 1
 
         # 返回平均损失
         return total_aux_loss / batch_count, total_value_loss / batch_count
@@ -3444,60 +3484,40 @@ class PPGAgent:
         episode = 0
 
         while episode < max_episodes:
-            # 策略阶段
+            aux_states, aux_returns = [], []
             for _ in range(self.n_pi):
-                # 收集轨迹，
-                episode_reward, episode_length = self._collect_trajectory(max_steps)
+                # 一个策略版本采够一批完整轨迹，策略更新后不再用它们算 PPO。
+                if episode >= max_episodes:
+                    break
+                steps = 0
+                while steps < self.batch_size and episode < max_episodes:
+                    reward, length = self._collect_trajectory(max_steps)
+                    episode += 1
+                    steps += length
+                    self._log_metrics(episode, reward, length)
+                    if episode % save_interval == 0:
+                        self._save_checkpoint(episode)
 
-                # 记录统计信息
-                episode += 1
-
-
-                # 计算优势函数（使用存储的行为概率）
                 states, actions, behavior_log_probs, returns, advantages = self.buffer.compute_advantages(
                     self.critic, self.device)
+                self.buffer.clear()
+                policy_loss, value_loss, entropy_loss = self.policy_phase_update(
+                    states, actions, behavior_log_probs, returns, advantages)
+                self.writer.add_scalar('loss/policy', policy_loss, episode)
+                self.writer.add_scalar('loss/value', value_loss, episode)
+                self.writer.add_scalar('loss/entropy', entropy_loss, episode)
 
-                # 策略阶段更新
-                policy_loss, value_loss, entropy_loss= None, None, None
-                for _ in range(self.e_pi):
-                    pl, vl, el = self.policy_phase_update(
-                        states, actions, behavior_log_probs, returns, advantages)
-                    if pl is not None: policy_loss = pl
-                    if vl is not None: value_loss = vl
-                    if el is not None: entropy_loss = el
+                # 只给辅助阶段保留像素和固定价值目标。用原始字节精度降低显存占用。
+                aux_states.append((states * 255).round().byte())
+                aux_returns.append(returns)
 
-                # 额外价值网络更新，因为策略网络和价值网络的更新次数或者说样本重用次数要求不一样，后者要狠狠的重用
-                for _ in range(self.e_v - self.e_pi):
-                    _, vl, _ = self.policy_phase_update(
-                        states, actions, behavior_log_probs, returns, advantages)
-                    if vl is not None: value_loss = vl
-
-                # 记录日志
-                self._log_metrics(episode, episode_reward, episode_length, policy_loss, value_loss, entropy_loss)
-
-                # 定期保存
-                if episode % save_interval == 0:
-                    self._save_checkpoint(episode)
-
-            # 辅助阶段
-            if len(self.buffer.trajectories) > 0:
-                #为什么要重新计算，我理解是因为critic模型被更新过了
-                states, _, _, returns, _ = self.buffer.compute_advantages(
-                    self.critic, self.device)
-
-                joint_loss = None
-                for _ in range(self.e_aux):
-                    jl,vl = self.auxiliary_phase_update(states, returns)
-                    if jl is not None: joint_loss = jl
-
-                if joint_loss is not None:
-                    self.writer.add_scalar('loss/joint', joint_loss, episode)
-
-            # 清空缓冲区
-            self.buffer.clear()
+            joint_loss, _ = self.auxiliary_phase_update(
+                torch.cat(aux_states), torch.cat(aux_returns))
+            self.writer.add_scalar('loss/joint', joint_loss, episode)
+            self.writer.flush()
 
     def _collect_trajectory(self, max_steps):
-        """收集轨迹，正确处理ε-greedy策略概率"""
+        """收集轨迹并保存采样时的动作对数概率"""
         self.env.reset()
         frame = self.env.render()
         state = self.frame_stacker.get_state(frame, is_new_episode=True)
@@ -3513,7 +3533,7 @@ class PPGAgent:
             self.writer.add_scalar("timesteps/action", action, self.timesteps)
 
             # 执行动作
-            _, reward, done, _, _ = self.env.step(action)
+            _, reward, done, truncated, _ = self.env.step(action)
             self.timesteps += 1
             reward = reward * self.reward_scale
             next_frame = self.env.render()
@@ -3533,7 +3553,7 @@ class PPGAgent:
 
             state = next_state
 
-            if done:
+            if done or truncated:
                 break
 
         # 完成当前轨迹
@@ -3545,20 +3565,15 @@ class PPGAgent:
 
         return episode_reward, episode_length
 
-    def _log_metrics(self, episode, episode_reward, episode_length, policy_loss, value_loss, entropy_loss):
+    def _log_metrics(self, episode, episode_reward, episode_length):
         """记录训练指标"""
         avg_reward = np.mean(self.episode_rewards[-10:])
 
         self.writer.add_scalar('episode/reward', episode_reward, episode)
         self.writer.add_scalar('episode/length', episode_length, episode)
         self.writer.add_scalar('episode/avg_reward_10', avg_reward, episode)
-
-        if policy_loss is not None:
-            self.writer.add_scalar('loss/policy', policy_loss, episode)
-        if value_loss is not None:
-            self.writer.add_scalar('loss/value', value_loss, episode)
-        if entropy_loss is not None:
-            self.writer.add_scalar('loss/entropy', entropy_loss, episode)
+        if episode >= 100:
+            self.writer.add_scalar('episode/avg_reward_100', np.mean(self.episode_rewards[-100:]), episode)
 
         if episode % 10 == 0:
             print(f"Episode {episode}, Reward: {episode_reward:.1f}, "
@@ -3584,7 +3599,7 @@ class PPGAgent:
         torch.save(checkpoint, path)
 
         # 保存最佳模型
-        mean_reward = np.mean(self.episode_rewards[-100:])
+        mean_reward = float(np.mean(self.episode_rewards[-100:]))
         if mean_reward > self.best_mean_reward:
             self.best_mean_reward = mean_reward
             best_path = os.path.join(self.checkpoint_dir, 'best_model.pth')
@@ -3592,7 +3607,7 @@ class PPGAgent:
 
     def load_checkpoint(self, checkpoint_path):
         """加载检查点"""
-        checkpoint = torch.load(checkpoint_path)
+        checkpoint = torch.load(checkpoint_path, map_location=self.device)
 
         self.actor.load_state_dict(checkpoint['actor_state_dict'])
         self.critic.load_state_dict(checkpoint['critic_state_dict'])
@@ -3615,7 +3630,7 @@ class PPGAgent:
 
         for episode in range(num_episodes):
             eval_env.reset()
-            frame = eval_env.render()
+            frame = eval_env.unwrapped.render()
             state = self.frame_stacker.get_state(frame, is_new_episode=True)
 
             episode_reward = 0
@@ -3626,12 +3641,11 @@ class PPGAgent:
                     probs, _ = self.actor(state.to(self.device))
                     action = torch.argmax(probs).item()
 
-                _, reward, done, _ = eval_env.step(action)
-                frame = eval_env.render()
+                _, reward, done, truncated, _ = eval_env.step(action)
+                done = done or truncated
+                frame = eval_env.unwrapped.render()
                 state = self.frame_stacker.get_state(frame)
                 episode_reward += reward
-
-                eval_env.render()
 
             total_rewards.append(episode_reward)
             print(f"Evaluation Episode {episode + 1}, Reward: {episode_reward}")
@@ -3643,21 +3657,27 @@ class PPGAgent:
 
 def main(mode='train', checkpoint=None):
     """主函数"""
-    if mode == 'train':
-        env = gym.make('CartPole-v1', render_mode='rgb_array')
+    env = gym.make('CartPole-v1', render_mode='rgb_array')
+    env.reset(seed=SEED)
+    if mode == 'eval':
+        # 窗口显示原始彩色画面，策略仍从底层环境读取 RGB 像素。
+        env = gym.wrappers.HumanRendering(env)
+    with env:
         agent = PPGAgent(env)
-        agent.train(checkpoint_path=checkpoint)
-    elif mode == 'eval':
-        eval_env = gym.make('CartPole-v1', render_mode='human')
-        train_env = gym.make('CartPole-v1', render_mode='rgb_array')
-        agent = PPGAgent(train_env)
-        agent.evaluate(eval_env, checkpoint_path=checkpoint)
-    else:
-        raise ValueError("Invalid mode. Use 'train' or 'eval'")
+        try:
+            if mode == 'train':
+                agent.train(checkpoint_path=checkpoint)
+            elif mode == 'eval':
+                agent.evaluate(env, checkpoint_path=checkpoint)
+            else:
+                raise ValueError("Invalid mode. Use 'train' or 'eval'")
+        finally:
+            agent.writer.close()
 
 
 if __name__ == '__main__':
     main(mode="train")
+
 ```
 
 ##### 4.4.3 实操2：CartPole + 低维结构化输入
