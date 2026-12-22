@@ -9978,305 +9978,7 @@ if __name__ == "__main__":
     #ddpg.showcase("./checkpoints/ddpg_episode_100.pth")
 ```
 
-##### 14.1.3 用于离散动作空间的环境？
 
-想起了我前面4.2节到2025/4/7还不能收敛的问题，似乎Actor-Critic方法里面的Critic一定要是V函数不能是Q函数。但DDPG里面，critic是Q函数，让人不禁想要照葫芦画瓢的解决4.2不能收敛的问题。然后我把DDPG的代码改叭改叭，用于离散动作的CartPole游戏。
-
-很苦恼，搞了很久，不能收敛，太玄学了。后来在AI的指导下修改为下面的代码，训练几百个回合后，回合reward最多只能到200多一点，不能像前面一些算法的几十万。
-
-AI对此的评价是：请注意，这种"离散化DDPG"的方法本质上是在重新发明轮子，标准的策略梯度方法（如PPO）或DQN变体在离散动作空间会更合适。
-
-```python
-import os
-import random
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.optim as optim
-from torch.utils.tensorboard import SummaryWriter
-import gym
-from collections import deque, namedtuple
-from torch.distributions import Categorical
-
-
-# 超参数配置
-class Config:
-    def __init__(self):
-        self.env_name = "CartPole-v1"  # 环境名称
-        self.seed = 42  # 随机种子
-        self.batch_size = 256  # 训练批次大小
-        self.gamma = 0.95  # 折扣因子
-        self.tau = 0.005  # 目标网络软更新系数
-        self.actor_lr = 1e-4  # Actor学习率
-        self.critic_lr = 1e-4  # Critic学习率
-        self.buffer_size = 100000  # 经验回放缓冲区大小
-        self.min_buffer_size = 1000  # 开始训练前的最小数据量
-        self.max_episodes = 10000  # 最大训练回合数
-        self.max_steps = 200000  # 每回合最大步数
-        self.exploration_noise = 0.1  # 动作探索噪声
-        self.save_interval = 100  # 保存模型的间隔（回合数）
-        self.checkpoint_dir = "./checkpoints"  # 模型保存路径
-        self.log_dir = "./logs"  # TensorBoard日志路径
-
-
-# 经验回放缓冲区
-class ReplayBuffer:
-    def __init__(self, buffer_size):
-        self.buffer = deque(maxlen=buffer_size)
-        self.experience = namedtuple("Experience", field_names=["state", "action", "reward", "next_state", "done"])
-
-    def add(self, state, action, reward, next_state, done):
-        e = self.experience(state, action, reward, next_state, done)
-        self.buffer.append(e)
-
-    def sample(self, batch_size):
-        experiences = random.sample(self.buffer, batch_size)
-        states = torch.FloatTensor(np.array([e.state for e in experiences]))
-        actions = torch.FloatTensor(np.array([e.action for e in experiences]))
-        rewards = torch.FloatTensor(np.array([e.reward for e in experiences])).unsqueeze(1)
-        next_states = torch.FloatTensor(np.array([e.next_state for e in experiences]))
-        dones = torch.FloatTensor(np.array([e.done for e in experiences])).unsqueeze(1)
-        return states, actions, rewards, next_states, dones
-
-    def __len__(self):
-        return len(self.buffer)
-
-
-# Actor网络（策略网络）
-class Actor(nn.Module):
-    def __init__(self, state_dim, action_dim):
-        super().__init__()
-        self.fc1 = nn.Linear(state_dim, 256)
-        self.fc2 = nn.Linear(256, 256)
-        self.fc3 = nn.Linear(256, action_dim)
-
-    def forward(self, x):
-        x = torch.relu(self.fc1(x))
-        x = torch.relu(self.fc2(x))
-        return torch.softmax(self.fc3(x), dim=1)
-
-
-# Critic网络（Q值网络）
-class Critic(nn.Module):
-    def __init__(self, state_dim, action_dim):
-        super().__init__()
-        # 对每个离散动作创建一个独立的Q值流
-        self.fc1 = nn.Linear(state_dim, 256)
-        self.fc2 = nn.Linear(256, 256)
-        self.fc3 = nn.Linear(256, action_dim)  # 输出每个动作的Q值
-
-    def forward(self, x, a=None):
-        x = torch.relu(self.fc1(x))
-        x = torch.relu(self.fc2(x))
-        x = self.fc3(x)
-        if a is not None:
-            return x.gather(1, a.long().unsqueeze(1))  # 选择特定动作的Q值
-        return x
-
-
-# DDPG算法
-class AC:
-    def __init__(self, config):
-        self.config = config
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-        # 初始化环境
-        self.env = gym.make(config.env_name, render_mode="human")
-        self.state_dim = self.env.observation_space.shape[0]
-        self.action_dim = self.env.action_space.n
-
-
-        # 初始化网络
-        self.actor = Actor(self.state_dim, self.action_dim).to(self.device)
-        self.actor_target = Actor(self.state_dim, self.action_dim).to(self.device)
-        self.actor_target.load_state_dict(self.actor.state_dict())
-        self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=config.actor_lr)
-
-        self.critic = Critic(self.state_dim, self.action_dim).to(self.device)
-        self.critic_target = Critic(self.state_dim, self.action_dim).to(self.device)
-        self.critic_target.load_state_dict(self.critic.state_dict())
-        self.critic_optimizer = optim.Adam(self.critic.parameters(), lr=config.critic_lr)
-
-        # 经验回放缓冲区
-        self.buffer = ReplayBuffer(config.buffer_size)
-
-        # 训练指标
-        self.writer = SummaryWriter(config.log_dir)
-        self.episode_rewards = []
-        self.total_steps = 0
-
-        # 随机种子
-        self._set_seed()
-
-    def _set_seed(self):
-        torch.manual_seed(self.config.seed)
-        np.random.seed(self.config.seed)
-        random.seed(self.config.seed)
-
-    def select_action(self, state, explore=True):
-        state = torch.FloatTensor(state).unsqueeze(0).to(self.device)
-        probs = self.actor(state).cpu().detach().numpy().flatten()
-
-        if explore:
-            action = np.random.choice(len(probs), p=probs)  # 按概率探索
-        else:
-            action = np.argmax(probs)
-        return action
-
-
-    def train_step(self):
-        if len(self.buffer) < self.config.batch_size:
-            return
-
-        # 从缓冲区采样
-        states, actions, rewards, next_states, dones = self.buffer.sample(self.config.batch_size)
-        states = states.to(self.device)
-        actions = actions.to(self.device)
-        rewards = rewards.to(self.device)
-        next_states = next_states.to(self.device)
-        dones = dones.to(self.device)
-
-        # Critic更新
-        with torch.no_grad():
-            next_probs = self.actor_target(next_states)
-            next_q = self.critic_target(next_states)
-            target_q = rewards + (1 - dones) * self.config.gamma * \
-                       (next_probs * next_q).sum(1, keepdim=True)
-
-        current_q = self.critic(states).gather(1, actions.long().unsqueeze(1))
-        critic_loss = nn.MSELoss()(current_q, target_q)
-
-        self.critic_optimizer.zero_grad()
-        critic_loss.backward()
-        self.critic_optimizer.step()
-
-        # Actor更新（使用可导的probability-based更新）
-        probs = self.actor(states)
-        q_values = self.critic(states)
-        actor_loss = -(probs * q_values).sum(1).mean()  # 可导的更新
-
-        self.actor_optimizer.zero_grad()
-        actor_loss.backward()
-        self.actor_optimizer.step()
-
-        # 软更新目标网络，#不是完全用actor网络更新，只用一点点比例
-        for param, target_param in zip(self.actor.parameters(), self.actor_target.parameters()):
-            target_param.data.copy_(self.config.tau * param.data + (1 - self.config.tau) * target_param.data)
-        for param, target_param in zip(self.critic.parameters(), self.critic_target.parameters()):
-            target_param.data.copy_(self.config.tau * param.data + (1 - self.config.tau) * target_param.data)
-
-        # 记录训练指标
-        self.writer.add_scalar("Loss/Critic", critic_loss.item(), self.total_steps)
-        self.writer.add_scalar("Loss/Actor", actor_loss.item(), self.total_steps)
-        self.writer.add_scalar("Perf/Q_value", current_q.mean().item(), self.total_steps)
-
-    def save_checkpoint(self, episode, reward):
-        if not os.path.exists(self.config.checkpoint_dir):
-            os.makedirs(self.config.checkpoint_dir)
-        checkpoint_path = os.path.join(self.config.checkpoint_dir, f"ac_episode_{episode}_{int(reward)}.pth")
-        torch.save({
-            "episode": episode,
-            "actor_state_dict": self.actor.state_dict(),
-            "critic_state_dict": self.critic.state_dict(),
-            "actor_target_state_dict": self.actor_target.state_dict(),
-            "critic_target_state_dict": self.critic_target.state_dict(),
-            "actor_optimizer_state_dict": self.actor_optimizer.state_dict(),
-            "critic_optimizer_state_dict": self.critic_optimizer.state_dict(),
-            #"buffer": self.buffer,
-            "episode_rewards": self.episode_rewards,
-            "total_steps": self.total_steps,
-        }, checkpoint_path)
-        print(f"Checkpoint saved at episode {episode}")
-
-    def load_checkpoint(self, checkpoint_path):
-        checkpoint = torch.load(checkpoint_path)
-        self.actor.load_state_dict(checkpoint["actor_state_dict"])
-        self.critic.load_state_dict(checkpoint["critic_state_dict"])
-        self.actor_target.load_state_dict(checkpoint["actor_target_state_dict"])
-        self.critic_target.load_state_dict(checkpoint["critic_target_state_dict"])
-        self.actor_optimizer.load_state_dict(checkpoint["actor_optimizer_state_dict"])
-        self.critic_optimizer.load_state_dict(checkpoint["critic_optimizer_state_dict"])
-        #self.buffer = checkpoint["buffer"]
-        self.episode_rewards = checkpoint["episode_rewards"]
-        self.total_steps = checkpoint["total_steps"]
-        print(f"Checkpoint loaded from {checkpoint_path}, resuming from episode {checkpoint['episode']}")
-        return checkpoint["episode"] + 1
-
-    def train(self, resume_checkpoint=None):
-        if resume_checkpoint:
-            start_episode = self.load_checkpoint(resume_checkpoint)
-        else:
-            start_episode = 0
-
-        for episode in range(start_episode, self.config.max_episodes):
-            state = self.env.reset()[0]
-            episode_reward = 0
-
-            for step in range(self.config.max_steps):
-                action = self.select_action(state)
-                next_state, reward, done, _, _ = self.env.step(action)
-                self.buffer.add(state, action, reward, next_state, done)
-                state = next_state
-                episode_reward += reward
-                self.total_steps += 1
-
-                # 训练一步
-                self.train_step()
-
-                if done:
-                    break
-
-            self.episode_rewards.append(episode_reward)
-            self.writer.add_scalar("Perf/Reward", episode_reward, episode)
-            print(f"Episode: {episode}, Reward: {episode_reward:.2f}, Steps: {step + 1}")
-
-            # 定期保存模型
-            if (episode + 1) % self.config.save_interval == 0 or episode_reward > 1000:
-                self.save_checkpoint(episode + 1, episode_reward)
-
-        self.env.close()
-        self.writer.close()
-
-    def showcase(self, checkpoint_path=None):
-        """加载训练好的策略网络并展示10回合游戏"""
-        if checkpoint_path:
-            self.load_checkpoint(checkpoint_path)
-
-        for episode in range(10):
-            state = self.env.reset()[0]
-            episode_reward = 0
-            done = False
-
-            for step in range(self.config.max_steps):
-                action = self.select_action(state, add_noise=False)  # 关闭探索噪声
-                #print(f"action#{step}:{action}")
-                next_state, reward, done, _, _ = self.env.step(action)
-                episode_reward += reward
-                state = next_state
-                self.env.render()  # 显示游戏画面
-                if done:
-                    break
-
-            print(f"Showcase Episode {episode + 1}, Reward: {episode_reward:.2f}")
-
-        self.env.close()
-
-
-if __name__ == "__main__":
-    config = Config()
-    ac = AC(config)
-
-    # 如果要恢复训练，可以指定checkpoint路径
-    # ac.train(resume_checkpoint="./checkpoints/ac_episode_100.pth")
-    ac.train()
-
-    ac.showcase("./checkpoints/ac_episode_97_0.pth")
-    
-```
-
-每个回合的reward走势，横轴是回合：
-
-![image-20250407182942211](img/RL/image-20250407182942211.png)
 
 #### 14.2 TD3 (双Q延迟更新DDPG)
 
@@ -10665,6 +10367,118 @@ main("train")
 DeepSeek整理的算法伪代码，牛逼哄哄：
 
 ![image-20250409114108202](img/RL/image-20250409114108202.png)
+
+##### 解惑
+
+```
+我看计算用的是 logPi(a|s)，a~Pi(s)，是不是说动作a虽然是从正态分布Pi(s)抽样而来的，但是要求Pi(a|s)这个概率尽量小，也就是a尽量的偏离分布的均值、且改分布的标准差尽量大
+第二个困惑就是，为什么Critic目标函数里，TD target的计算也要纳入熵正则？
+```
+
+**对于未经变换的高斯策略，熵正则会鼓励增大标准差。** 动作与均值的绝对距离会随之增大，但用标准差衡量，动作偏离均值的程度没有变。理解这一点的关键是看清楚反向传播时什么保持不变。
+
+###### 为什么看起来像是在鼓励低概率动作？
+
+固定一个状态，SAC 的 Actor 希望最大化
+
+$$
+J_\pi(s)=\mathbb E_{a\sim\pi_\theta(\cdot\mid s)}
+\left[Q(s,a)-\alpha\log\pi_\theta(a\mid s)\right].
+$$
+
+$$
+s,\quad a,\quad \pi_\theta(a\mid s),\quad Q(s,a),\quad \alpha
+$$
+
+依次表示当前状态、采样动作、策略在该动作处的概率密度、动作价值和温度系数。下面只看熵项，假设温度系数为正。
+
+对于同一个分布，越靠近尾部的样本，概率密度越低，负对数密度确实越大。但单个样本的负对数密度只是对熵的一次采样估计。策略的微分熵是它在当前策略下的期望。
+
+$$
+\mathcal H\bigl(\pi_\theta(\cdot\mid s)\bigr)
+=\mathbb E_{a\sim\pi_\theta(\cdot\mid s)}
+\left[-\log\pi_\theta(a\mid s)\right].
+$$
+
+这里容易忽略的是，**策略参数变化时，产生样本的分布也跟着变。**
+
+###### 重参数化以后，偏离均值的那一项去了哪里？
+
+先看一维高斯策略。为简洁起见，省略均值和标准差对状态的依赖。
+
+$$
+\pi_\theta(\cdot\mid s)=\mathcal N(\mu,\sigma^2),
+\qquad \sigma>0.
+$$
+
+把负对数密度展开，就能看到引起疑惑的平方项。
+
+$$
+-\log\pi_\theta(a\mid s)
+=\log\sigma
++\frac{(a-\mu)^2}{2\sigma^2}
++\frac12\log(2\pi).
+$$
+
+如果把动作固定住，移开均值确实能让平方项变大。SAC 更新 Actor 时使用重参数化采样，求导时固定的是本次抽到的标准正态噪声，动作会随均值和标准差一起变化。
+
+$$
+\epsilon\sim\mathcal N(0,1),
+\qquad a=\mu+\sigma\epsilon,
+\qquad \frac{a-\mu}{\sigma}=\epsilon.
+$$
+
+代回去就会发现，平方项中的均值和标准差都消掉了。
+
+$$
+\begin{aligned}
+-\log\pi_\theta(\mu+\sigma\epsilon\mid s)
+&=\log\sigma
++\frac{(\mu+\sigma\epsilon-\mu)^2}{2\sigma^2}
++\frac12\log(2\pi)\\
+&=\log\sigma+\frac{\epsilon^2}{2}+\frac12\log(2\pi).
+\end{aligned}
+$$
+
+以均值和对数标准差为 Actor 的两个输出，记本次采样的负对数密度为
+
+$$
+\ell=\log\sigma,\qquad
+h(\mu,\ell;\epsilon)
+=\ell+\frac{\epsilon^2}{2}+\frac12\log(2\pi).
+$$
+
+固定噪声，对两个输出分别求导。
+
+$$
+\boxed{\frac{\partial h}{\partial\mu}=0,\qquad
+\frac{\partial h}{\partial\ell}=1}
+$$
+
+即使只采样一次，熵项对均值的直接梯度也为零，对对数标准差的梯度恒为一。抽到尾部样本时，熵奖励的数值更大，但它推动标准差增大的力度与抽到中心附近的样本完全一样。
+
+常见的 SAC 实现还会用双曲正切函数把动作压到有限区间。
+
+$$
+u=\mu+\sigma\epsilon,\qquad a=\tanh(u).
+$$
+
+变换会把绝对值很大的输入压到动作边界附近。计算最终动作的熵时还要考虑这部分压缩，因此熵项也可能影响均值，继续增大标准差也可能降低最终动作的熵。此外，Actor 的更新还受到动作价值项的影响。
+
+###### Critic的优化为什么也要纳入熵正则？
+
+**Critic 的职责是评估 Actor 在当前优化目标下能够获得的累积收益。**
+
+- 传统 RL 将收益定义为环境奖励，因此 Critic 评估累积环境奖励。
+- SAC 将收益定义为环境奖励和策略熵奖励之和，因此 Critic 需要评估这两部分累积收益。
+
+再严谨一点，SAC 对两者的分工是：
+
+- **Critic** 评估当前环境奖励、未来环境奖励以及未来熵奖励。
+- **Actor** 在 Critic 评估结果的基础上，再加上当前的熵奖励进行优化。
+
+
+
 
 ##### 14.3.2 练习
 
@@ -11074,7 +10888,7 @@ if __name__ == '__main__':
 
 ![image-20250409142337307](img/RL/image-20250409142337307.png)
 
-![image-20250409144028364](img/RL/image-20250409144028364.png)
+
 
 #### 14.4 三个方法如何选择
 
@@ -14271,7 +14085,13 @@ https://openlab-flowers.inria.fr/t/how-many-random-seeds-should-i-use-statistica
 
 #### 17.3 几个让人抓狂混淆的概念
 
+
+
 ![image-20250427173645005](img/RL/image-20250427173645005.png)
+
+```
+DQN 的行为策略是 ε-贪心策略（带有随机策略），学习策略是贪心策略，DDPG 和 TD3 的行为策略是加入探索噪声的确定性策略，学习策略是无噪声的确定性策略，SAC 的行为策略可以是历史版本的随机策略，学习策略是当前的随机策略，**四者都允许使用与学习策略不同的行为策略产生的经验进行训练，因此属于 Off-policy 算法。**
+```
 
 ![image-20250428091747302](img/RL/image-20250428091747302.png)
 
