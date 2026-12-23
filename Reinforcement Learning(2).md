@@ -1185,62 +1185,112 @@ if __name__ == "__main__":
 下面SB3的pong的训练可以收敛。
 
 ```python
-import gymnasium as gym
-
-from stable_baselines3.common.env_util import make_atari_env
-from stable_baselines3.common.vec_env import VecFrameStack
-from stable_baselines3 import A2C
-import ale_py
-from ale_py.registration import register_v0_v4_envs
+import argparse
 from pathlib import Path
 
+import ale_py
+import gymnasium as gym
+from ale_py.registration import register_v0_v4_envs
+from stable_baselines3 import A2C
+from stable_baselines3.common.env_util import make_atari_env
+from stable_baselines3.common.vec_env import VecFrameStack
+
 ROOT = Path(__file__).resolve().parents[1]
-if "PongNoFrameskip-v4" not in gym.registry:
+GAME = "PongNoFrameskip-v4"
+CHECKPOINT = ROOT / "checkpoints" / "a2c_pong"
+SAVE_EVERY = 1_000_000
+
+if GAME not in gym.registry:
     register_v0_v4_envs()
 
-game = "PongNoFrameskip-v4"
 
-vec_env = make_atari_env(game, n_envs=4, seed=0)
-vec_env = VecFrameStack(vec_env, n_stack=4)
+def make_training_env():
+    env = make_atari_env(GAME, n_envs=4, seed=0)
+    return VecFrameStack(env, n_stack=4)
 
-model = A2C(
-    "CnnPolicy",
-    vec_env,
-    verbose=1,
-    tensorboard_log=str(ROOT / "runs"),
-    ent_coef=0.01,  # Atari 上保留探索，默认 0 容易过早确定策略
-    seed=0,
-)
-# Pong 通常需要数百万步，1M 步更多是预热阶段。
-model.learn(total_timesteps=10_000_000)
-checkpoint = ROOT / "checkpoints" / "a2c_pong"
-checkpoint.parent.mkdir(exist_ok=True)
-model.save(str(checkpoint))
-vec_env.close()
-del model
 
-# 测试环境用单个环境，开启确定性预测，评测 5 局后退出。
-eval_env = make_atari_env(
-    game, n_envs=1, seed=0, env_kwargs={"render_mode": "human"}
-)
-eval_env = VecFrameStack(eval_env, n_stack=4)
-model = A2C.load(str(checkpoint), env=eval_env)
+def make_evaluation_env():
+    env = make_atari_env(
+        GAME,
+        n_envs=1,
+        seed=0,
+        env_kwargs={"render_mode": "human"},
+    )
+    return VecFrameStack(env, n_stack=4)
 
-obs = eval_env.reset()
-episode = 0
-scores = []
-while episode < 5:
-    action, _states = model.predict(obs, deterministic=True)
-    obs, rewards, dones, infos = eval_env.step(action)
-    eval_env.render()
-    if dones[0]:
-        episode += 1
-        score = infos[0].get("episode", {}).get("r", rewards[0])
-        scores.append(float(score))
-        print(f"Evaluation episode {episode}/5: reward={score}")
-        obs = eval_env.reset()
-print(f"Mean evaluation reward: {sum(scores) / len(scores):.2f}")
-eval_env.close()
+
+def evaluate(checkpoint):
+    env = make_evaluation_env()
+    model = A2C.load(str(checkpoint), env=env)
+    obs = env.reset()
+    episode = 0
+    scores = []
+
+    try:
+        while episode < 5:
+            action, _ = model.predict(obs, deterministic=True)
+            obs, rewards, dones, infos = env.step(action)
+            env.render()
+            if dones[0]:
+                episode += 1
+                score = infos[0].get("episode", {}).get("r", rewards[0])
+                scores.append(float(score))
+                print(f"Evaluation episode {episode}/5: reward={score}")
+                obs = env.reset()
+    finally:
+        env.close()
+
+    print(f"Mean evaluation reward: {sum(scores) / len(scores):.2f}")
+
+
+def train(total_timesteps):
+    env = make_training_env()
+    model = A2C(
+        "CnnPolicy",
+        env,
+        verbose=1,
+        tensorboard_log=str(ROOT / "runs"),
+        ent_coef=0.01,
+        seed=0,
+    )
+    checkpoint_dir = CHECKPOINT.parent
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        while model.num_timesteps < total_timesteps:
+            target = min(
+                model.num_timesteps + SAVE_EVERY,
+                total_timesteps,
+            )
+            model.learn(
+                total_timesteps=target - model.num_timesteps,
+                reset_num_timesteps=False,
+                tb_log_name="A2C_Pong",
+            )
+            model.save(str(CHECKPOINT))
+            print(f"Saved checkpoint at {model.num_timesteps} steps")
+    finally:
+        env.close()
+
+    # 训练结束后仍然进行确定性 GUI 评测。
+    evaluate(CHECKPOINT)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=("train", "eval"))
+    parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT)
+    parser.add_argument("--timesteps", type=int, default=10_000_000)
+    args = parser.parse_args()
+
+    if args.mode == "train":
+        train(args.timesteps)
+    else:
+        evaluate(args.checkpoint)
+
+
+if __name__ == "__main__":
+    main()
 
 ```
 
