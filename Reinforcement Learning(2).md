@@ -445,9 +445,7 @@ Pong游戏看似和Breakout游戏很类似，似乎把上面的代码拿过来�
 
 ##### 1.3.1 手搓PPO方法(没搞定)
 
-不收敛。我要哭了，我已经仔细参考1.3.5 cleanRL的代码反复比对修改了代码，但就是不收敛。
-
-cleanRL和SB3的PPO实现，都可以对Pong这个任务收敛。见1.3.4和1.3.5，说明这个事情本身是可行的。
+训练可以收敛，代码如下：
 
 ```python
 import os
@@ -474,11 +472,16 @@ from datetime import datetime as dt
 import ale_py #这个虽然是灰的，也不能删除
 import torch.nn.init as init
 
+# 若 ale_py 因向量环境导入失败而跳过注册，补注册单环境所需的 v0/v4 ID。
+if "PongNoFrameskip-v4" not in gym.registry:
+    from ale_py.registration import register_v0_v4_envs
+
+    register_v0_v4_envs()
+
 # 忽略警告
 warnings.filterwarnings("ignore")
 
-logTimestamp = dt.now().strftime("%y%m%d_%H%M%S")
-writer = SummaryWriter(f"logs/ppo_{logTimestamp}")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 class PPOConfig:
@@ -497,7 +500,7 @@ class PPOConfig:
         self.gamma = 0.99  # 折扣因子
         self.gae_lambda = 0.95  # GAE参数
         self.num_minibatches = 4   # 小批量数
-        self.update_epochs = 10  # 每次更新的epoch数
+        self.update_epochs = 4  # 每次更新的epoch数
         self.clip_coef = 0.1  # PPO的clip系数
         self.ent_coef = 0.01  # 熵系数
         self.vf_coef = 0.5  # value函数系数
@@ -509,7 +512,7 @@ class PPOConfig:
         self.cnn_features_dim = 512
 
         # 其他参数
-        self.save_freq = 50_000  # 保存模型的频率
+        self.save_freq = 200_000  # 保存模型的频率
         self.checkpoint_path = "ppo_pong_checkpoints"  # 模型保存路径
 
 def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
@@ -574,7 +577,7 @@ class PPOBuffer:
 
         # 初始化缓冲区
         self.obs = torch.zeros((config.num_steps,) + obs_shape).to(device)
-        self.actions = torch.zeros((config.num_steps,) + action_shape).to(device)
+        self.actions = torch.zeros((config.num_steps,) + action_shape, dtype=torch.long, device=device)
         self.logprobs = torch.zeros((config.num_steps,)).to(device)
         self.rewards = torch.zeros((config.num_steps,)).to(device)
         self.dones = torch.zeros((config.num_steps,)).to(device)
@@ -644,7 +647,7 @@ def make_env(env_id: str, seed: int, capture_video: bool = False, render_mode="r
 
     # Atari预处理
     env = NoopResetEnv(env, noop_max=30)
-    #env = MaxAndSkipEnv(env, skip=4)  # ALE已经跳过4帧，这里再跳过4帧(总共8帧)
+    env = MaxAndSkipEnv(env, skip=4)  # PongNoFrameskip-v4 本身每步只推进 1 帧
     env = EpisodicLifeEnv(env)
     env = FireResetEnv(env)
     env = ClipRewardEnv(env)
@@ -687,8 +690,12 @@ class PPOTrainer:
         self.global_step = 0
         self.episode_reward = 0
         self.episode_length = 0
+        self.episode_rewards = []
 
     def train(self):
+        logTimestamp = dt.now().strftime("%y%m%d_%H%M%S_%f")
+        writer = SummaryWriter(os.path.join(ROOT, "runs", f"ppo_{logTimestamp}"))
+        print(f"TensorBoard: {writer.log_dir}")
         #只主动reset环境一次，后面就一直连续不断
         obs, _ = self.env.reset()
         obs = torch.Tensor(np.array(obs)).to(self.device)
@@ -715,19 +722,25 @@ class PPOTrainer:
                     value.flatten(),
                 )
                 done = terminated or truncated #对应的是next_obs是否结束
-                # 关键修复2：回合中途结束时立即重置环境
+                # 保留 done，下一次 buffer.add 需要它来标记新回合的起点。
                 if done:
                     next_obs, _ = self.env.reset()
-                    done = False
 
                 # 更新观察
                 obs = torch.Tensor(np.array(next_obs)).to(self.device)
 
                 # 记录回合信息
                 if isinstance(info, dict)  and "episode" in info:
-                    print(f"Episode len: {info['episode']['l']}: reward={info['episode']['r']:.2f}")
+                    episode_reward = float(info['episode']['r'])
+                    self.episode_rewards.append(episode_reward)
+                    print(f"Episode len: {info['episode']['l']}: reward={episode_reward:.2f}")
                     writer.add_scalar("episode/episode_len", info['episode']['l'], self.global_step)
-                    writer.add_scalar("episode/episode_rew", info['episode']['r'], self.global_step)
+                    writer.add_scalar("episode/episode_rew", episode_reward, self.global_step)
+                    writer.add_scalar(
+                        "episode/episode_rew_100",
+                        np.mean(self.episode_rewards[-100:]),
+                        self.global_step,
+                    )
 
             # 如果退出回合的时候，回合并没有结束，而是因为达到了num_steps结束的，那么优势函数的计算，要基于最后一个状态的value来bootstrap
             # 计算最后一个观察的价值
@@ -777,7 +790,7 @@ class PPOTrainer:
                     if self.config.clip_vloss:
                         v_loss_unclipped = (newvalue - mb_returns) ** 2
                         v_clipped = mb_values + torch.clamp(
-                            newvalue - mb_returns,
+                            newvalue - mb_values,
                             -self.config.clip_coef,
                             self.config.clip_coef,
                         )
@@ -799,9 +812,10 @@ class PPOTrainer:
                     nn.utils.clip_grad_norm_(self.agent.parameters(), self.config.max_grad_norm)
                     self.optimizer.step()
 
-            # 保存检查点
-            if self.global_step % self.config.save_freq == 0:
+            # 每次按整个 rollout 更新，未必恰好落在 save_freq 的倍数上。
+            if self.global_step % self.config.save_freq < self.config.num_steps:
                 self.save_checkpoint(f"ppo_pong_{self.global_step}.pt")
+        writer.close()
 
     def save_checkpoint(self, filename: str):
         """保存模型检查点"""
@@ -824,9 +838,10 @@ class PPOTrainer:
 
         print(f"Loaded checkpoint from {checkpoint_path}")
 
-    def evaluate(self, num_episodes: int = 5, render: bool = True):
+    def evaluate(self, num_episodes: int = 5, render: bool = True, deterministic: bool = True):
         """评估模型性能"""
-        eval_env = make_env(self.config.env_id, self.config.seed + 1, render_mode="human")
+        eval_env = make_env(self.config.env_id, self.config.seed + 1,
+                            render_mode="human" if render else "rgb_array")
 
         episode_rewards = []
 
@@ -839,7 +854,11 @@ class PPOTrainer:
                 obs_tensor = torch.Tensor(np.array(obs)).to(self.device).unsqueeze(0)
 
                 with torch.no_grad():
-                    action, _, _, _ = self.agent.get_action_and_value(obs_tensor)
+                    if deterministic:
+                        logits = self.agent.actor(self.agent.feature_extractor(obs_tensor))
+                        action = logits.argmax(dim=-1)
+                    else:
+                        action, _, _, _ = self.agent.get_action_and_value(obs_tensor)
 
                 obs, reward, terminated, truncated, _ = eval_env.step(action.cpu().numpy()[0])
                 done = terminated or truncated
@@ -848,6 +867,7 @@ class PPOTrainer:
             episode_rewards.append(episode_reward)
             print(f"Evaluation Episode {i + 1}: Reward = {episode_reward}")
 
+        eval_env.close()
         print(f"\nMean Reward over {num_episodes} episodes: {np.mean(episode_rewards):.2f}")
 
 
@@ -857,20 +877,19 @@ if __name__ == "__main__":
 
     # 训练模型
     trainer.train()
-
+    #trainer.load_checkpoint('/home/bison/d3rlpy/ppo_pong_checkpoints/ppo_pong_1000448.pt')
+    
     # 评估模型
     trainer.evaluate(render=True)
+
 ```
 
 ##### 1.3.2 手搓Actor-Critic方法
 
-**不收敛**，没有明显的收敛趋势。
-
-但如果把env_id改为Breakout就有收敛的趋势（如下图），说明代码本身没有问题，主要还是环境的差异，可能A-C算法确实不好搞定Pong任务，毕竟reward太稀疏了，TD(0) 方法不凑效。1.3.3也验证了我的猜想。
-
-![image-20250520181508945](img/RL/image-20250520181508945.png)
+keyi收敛。
 
 ```python
+import argparse
 import os
 import gymnasium as gym
 import numpy as np
@@ -889,15 +908,16 @@ import ale_py
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-log_dir = "logs"
-os.makedirs(log_dir, exist_ok=True)
-writer = SummaryWriter(log_dir=os.path.join(log_dir, datetime.now().strftime("%Y%m%d-%H%M%S")))
+log_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runs")
 
 # ---------------------------
 # 环境封装
 # ---------------------------
 def make_env(env_id, seed):
     def thunk():
+        if env_id.startswith("ALE/") and env_id not in gym.registry:
+            from ale_py.registration import register_v5_envs
+            register_v5_envs()
         env = gym.make(env_id, render_mode="rgb_array")
         env = gym.wrappers.RecordEpisodeStatistics(env)
         env.reset(seed=seed)
@@ -912,6 +932,11 @@ def make_env(env_id, seed):
 
         # 图像预处理
         env = GrayscaleObservation(env, keep_dim=False)
+        if env_id == "ALE/Pong-v5":
+            # Pong 场地在第 34:194 行，灰度 83 是背景，保留球和两侧球拍。
+            env = TransformObservation(
+                env, lambda frame: (frame[34:194] != 83).astype(np.uint8) * 255,
+                observation_space=gym.spaces.Box(0, 255, (160, 160), np.uint8))
         env = ResizeObservation(env, shape=(84, 84))
         env = TransformObservation(env, lambda obs: obs.astype(np.float32) / 255.0,
                                    observation_space=gym.spaces.Box(0.0, 1.0, shape=env.observation_space.shape,
@@ -942,7 +967,7 @@ class ActorCriticNet(nn.Module):
     def forward(self, x):
         features = self.shared_cnn(x)
         logits = self.actor(features)
-        value = self.critic(features).squeeze()
+        value = self.critic(features).squeeze(-1)
         return logits, value
 
 
@@ -950,7 +975,7 @@ class ActorCriticNet(nn.Module):
 # Agent 封装
 # ---------------------------
 class ActorCriticAgent:
-    def __init__(self, observation_space, action_space, lr=1e-4, gamma=0.99):
+    def __init__(self, observation_space, action_space, lr=3e-4, gamma=0.99):
         self.gamma = gamma
         self.net = ActorCriticNet(observation_space, action_space).to(device)
         self.optimizer = torch.optim.Adam(self.net.parameters(), lr=lr)
@@ -962,22 +987,92 @@ class ActorCriticAgent:
         log_prob = probs.log_prob(action)
         return action, log_prob, value, probs.entropy()
 
-    def train_step(self, obs, action, log_prob, value, reward, next_obs, done, entropy):
+    def train_step(self, log_prob, value, reward, next_obs, done, entropy):
+        # 每列是一个独立环境，按时间倒序计算多步 TD 目标。
         with torch.no_grad():
             _, next_value = self.net(next_obs)
-            target = reward + self.gamma * next_value.detach() * (1 - done)
+            target = torch.empty_like(reward)
+            for t in reversed(range(len(reward))):
+                next_value = reward[t] + self.gamma * next_value * (1 - done[t])
+                target[t] = next_value
 
         advantage = target - value
         actor_loss = -(log_prob * advantage.detach()).mean()
         critic_loss = advantage.pow(2).mean()
-        loss = actor_loss + critic_loss - 0.1 * entropy.mean()
+        loss = actor_loss + 0.5 * critic_loss - 0.01 * entropy.mean()
 
         self.optimizer.zero_grad()
         loss.backward()
+        nn.utils.clip_grad_norm_(self.net.parameters(), 0.5)
         self.optimizer.step()
         return loss.item(), actor_loss.item(), critic_loss.item()
 
-def report_infos(infos, timestep):
+    def save_checkpoint(self, path, timestep):
+        torch.save({
+            "model": self.net.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "timestep": timestep,
+        }, path)
+        print(f"Saved checkpoint: {path}", flush=True)
+
+    def load_checkpoint(self, path, resume=False):
+        checkpoint = torch.load(path, map_location=device, weights_only=True)
+        if "model" not in checkpoint:  # 旧版只保存了网络权重
+            self.net.load_state_dict(checkpoint)
+            print(f"Loaded weights: {path}")
+            if resume:
+                print("旧版 checkpoint 没有 Adam 状态和步数，使用新优化器，从 0 计步。")
+            return 0
+        self.net.load_state_dict(checkpoint["model"])
+        if resume:
+            self.optimizer.load_state_dict(checkpoint["optimizer"])
+        print(f"Loaded checkpoint: {path}, timestep={checkpoint['timestep']}")
+        return checkpoint["timestep"]
+
+    @torch.no_grad()
+    def evaluate(self, env, num_episodes=5, render=True):
+        """逐局评测，选择概率最大的动作，不进行随机采样。"""
+        if render:
+            import pygame
+            pygame.display.init()
+            screen = pygame.display.set_mode((480, 630))
+            clock = pygame.time.Clock()
+        was_training = self.net.training
+        self.net.eval()
+        scores = []
+        try:
+            for episode in range(1, num_episodes + 1):
+                obs, _ = env.reset()
+                score = 0.0
+                if render:
+                    pygame.display.set_caption(f"Pong | Episode {episode}/{num_episodes}")
+                while True:
+                    if render:
+                        for event in pygame.event.get():
+                            if event.type == pygame.QUIT:
+                                return None
+                        frame = pygame.surfarray.make_surface(env.render().swapaxes(0, 1))
+                        pygame.transform.scale(frame, screen.get_size(), screen)
+                        pygame.display.flip()
+                        clock.tick(env.metadata["render_fps"])
+                    obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
+                    logits, _ = self.net(obs_t.unsqueeze(0))
+                    action = logits.argmax(dim=-1).item()
+                    obs, reward, terminated, truncated, info = env.step(action)
+                    score += reward
+                    if terminated or truncated:
+                        break
+                score = float(info.get("episode", {}).get("r", score))
+                scores.append(score)
+                print(f"Episode {episode}/{num_episodes}: {score:.1f}")
+        finally:
+            self.net.train(was_training)
+            if render:
+                pygame.display.quit()
+        print(f"Mean reward: {np.mean(scores):.2f}")
+        return float(np.mean(scores))
+
+def report_infos(infos, timestep, writer):
     reward_list = []
     length_list = []
     for info in infos:
@@ -995,118 +1090,158 @@ def report_infos(infos, timestep):
 # ---------------------------
 # 主训练循环
 # ---------------------------
-def train():
-    env_id = "ALE/Pong-v5"
-    #env_id = "ALE/Breakout-v5"
+def train(total_timesteps=1_000_000, checkpoint=None, env_id="ALE/Pong-v5"):
+    if total_timesteps <= 0:
+        raise ValueError("total_timesteps 必须为正数")
     num_envs = 13
-    total_timesteps = 1_000_000
+    n_steps = 20
     log_interval = 100
     save_interval = 100_000
 
+    torch.manual_seed(42)
     envs = make_vec_env(env_id, num_envs=num_envs, seed=42)
     agent = ActorCriticAgent(envs.observation_space, envs.action_space.n)
+    start = agent.load_checkpoint(checkpoint, resume=True) if checkpoint else 0
+    end = start + total_timesteps
+    run_name = datetime.now().strftime("ac_pong_%Y%m%d-%H%M%S-%f")
+    writer = SummaryWriter(os.path.join(log_dir, run_name))
+    print(f"TensorBoard: {writer.log_dir}")
 
-
-    model_dir = "checkpoints"
+    model_dir = os.path.join("checkpoints", run_name)
     os.makedirs(model_dir, exist_ok=True)
 
     obs = envs.reset()
-    obs = torch.tensor(obs, dtype=torch.float32).to(device)
+    obs = torch.as_tensor(obs, dtype=torch.float32, device=device)
     print(f"obs shape:{obs.shape}")
-
-
-
-    for timestep in range(1, total_timesteps + 1):
+    rollout = []
+    for timestep in range(start + 1, end + 1):
         action, log_prob, value, entropy = agent.select_action(obs)
 
         next_obs, reward, done, infos = envs.step(action.cpu().numpy())
-        next_obs_t = torch.tensor(next_obs, dtype=torch.float32).to(device)
-        if timestep == 1: print(f"next_obs shape:{next_obs.shape}")
-        reward_t = torch.tensor(reward, dtype=torch.float32).to(device)
-        done_t = torch.tensor(done, dtype=torch.float32).to(device)
+        obs = torch.as_tensor(next_obs, dtype=torch.float32, device=device)
+        reward_t = torch.as_tensor(reward, dtype=torch.float32, device=device)
+        done_t = torch.as_tensor(done, dtype=torch.float32, device=device)
 
-        #并行环境下的next_obs和done是需要特殊处理的
-        true_next_obs = []
-        true_done = []
-        for env_idx in range(envs.num_envs):
-            if done_t[env_idx].item() > 0:
-                if infos[env_idx]["TimeLimit.truncated"]:  # 被截断了，不是真的结束，那么这个时间步的done flag应该为false
-                    true_done.append(torch.tensor(0.0))
-                    true_next_obs.append(next_obs_t[env_idx])
-                else:  # 是真的一个回合结束了，由于环境自动reset，所以next_states并不是真的随后一个状态，而是reset后下一回合的新状态
-                    next_stt = infos[env_idx]["terminal_observation"]
-                    true_next_obs.append(torch.tensor(next_stt, dtype=torch.float32))
-                    true_done.append(done_t[env_idx])
-            else:
-                true_next_obs.append(next_obs_t[env_idx])
-                true_done.append(done_t[env_idx])
-        true_next_obs = torch.stack(true_next_obs).to(device)
-        true_done = torch.stack(true_done).to(device)
+        # SubprocVecEnv 自动 reset。时间截断时只从重置前的最后一帧补上价值。
+        for i in np.flatnonzero(done):
+            if infos[i]["TimeLimit.truncated"]:
+                final_obs = torch.as_tensor(infos[i]["terminal_observation"], device=device)
+                with torch.no_grad():
+                    _, final_value = agent.net(final_obs.unsqueeze(0))
+                    reward_t[i] += agent.gamma * final_value[0]
 
+        rollout.append((log_prob, value, reward_t, done_t, entropy))
+        if len(rollout) == n_steps or timestep == end:
+            log_probs, values, rewards, dones, entropies = map(torch.stack, zip(*rollout))
+            loss, actor_loss, critic_loss = agent.train_step(
+                log_probs, values, rewards, obs, dones, entropies)
+            rollout.clear()
+            if (timestep - start) % log_interval == 0:
+                writer.add_scalar("steps/ActorLoss", actor_loss, timestep)
+                writer.add_scalar("steps/CriticLoss", critic_loss, timestep)
+                writer.add_scalar("steps/Entropy", entropies.mean().item(), timestep)
 
-        loss, actor_loss, critic_loss = agent.train_step(
-            obs, action, log_prob, value, reward_t, true_next_obs, true_done, entropy )
+        report_infos(infos, timestep, writer)
 
-        if timestep % log_interval == 0:
-            writer.add_scalar("steps/ActorLoss", actor_loss, timestep)
-            writer.add_scalar("steps/CriticLoss", critic_loss, timestep)
+        if (timestep - start) % save_interval == 0 or timestep == end:
+            path = os.path.join(model_dir, f"ac_{timestep}.pt")
+            agent.save_checkpoint(path, timestep)
 
-        obs = next_obs_t
-
-        report_infos(infos, timestep)
+    envs.close()
+    writer.close()
+    return path
 
 
+def main():
+    parser = argparse.ArgumentParser(description="Actor-Critic 训练和确定性 GUI 评测")
+    parser.add_argument("--checkpoint", help="加载已有 checkpoint 续训或评测")
+    parser.add_argument("--eval-only", action="store_true", help="只评测，不训练")
+    parser.add_argument("--timesteps", type=int, default=1_000_000, help="本次新增的并行训练步数")
+    args = parser.parse_args()
+    if args.eval_only and not args.checkpoint:
+        parser.error("--eval-only 需要指定 --checkpoint")
+    if args.timesteps <= 0:
+        parser.error("--timesteps 必须为正数")
 
+    env_id = "ALE/Pong-v5"
+    checkpoint = args.checkpoint
+    if not args.eval_only:
+        checkpoint = train(args.timesteps, checkpoint, env_id)
 
-
-        if timestep % save_interval == 0:
-            torch.save(agent.net.state_dict(), os.path.join(model_dir, f"ac_{timestep}.pt"))
-            print(f"Model saved at timestep {timestep}")
+    # 使用与训练一致的预处理，在单个 GUI 窗口中依次评测 5 局。
+    with make_env(env_id, seed=100)() as env:
+        agent = ActorCriticAgent(env.observation_space, env.action_space.n)
+        agent.load_checkpoint(checkpoint)
+        agent.evaluate(env, num_episodes=5)
 
 
 if __name__ == "__main__":
-    train()
+    main()
 
 ```
 
 ##### 1.3.3 SB3实现的A2C方式
 
-下面SB3的pong的训练也不收敛。训练了100万步，看不到收敛的趋势。
-
-把env_id换成 "BreakoutNoFrameskip-v4"能看到明显的收敛趋势（如下图），演示效果也很好。
-
-![image-20250521085052566](img/RL/image-20250521085052566.png)
-
-
+下面SB3的pong的训练可以收敛。
 
 ```python
+import gymnasium as gym
+
 from stable_baselines3.common.env_util import make_atari_env
 from stable_baselines3.common.vec_env import VecFrameStack
 from stable_baselines3 import A2C
 import ale_py
+from ale_py.registration import register_v0_v4_envs
+from pathlib import Path
 
-game="PongNoFrameskip-v4"
+ROOT = Path(__file__).resolve().parents[1]
+if "PongNoFrameskip-v4" not in gym.registry:
+    register_v0_v4_envs()
+
+game = "PongNoFrameskip-v4"
 
 vec_env = make_atari_env(game, n_envs=4, seed=0)
 vec_env = VecFrameStack(vec_env, n_stack=4)
 
-model = A2C("CnnPolicy", vec_env, verbose=1, tensorboard_log="logs")
-model.learn(total_timesteps=1_000_000)
-model.save("a2c_pong")
+model = A2C(
+    "CnnPolicy",
+    vec_env,
+    verbose=1,
+    tensorboard_log=str(ROOT / "runs"),
+    ent_coef=0.01,  # Atari 上保留探索，默认 0 容易过早确定策略
+    seed=0,
+)
+# Pong 通常需要数百万步，1M 步更多是预热阶段。
+model.learn(total_timesteps=10_000_000)
+checkpoint = ROOT / "checkpoints" / "a2c_pong"
+checkpoint.parent.mkdir(exist_ok=True)
+model.save(str(checkpoint))
+vec_env.close()
 del model
 
-# 测试环境用单个环境，模型要开启确定性预测，否则表现会很糟糕
-vec_env = make_atari_env(game, n_envs=1, seed=0)
-vec_env = VecFrameStack(vec_env, n_stack=4)
-model = A2c.load("a2c_pong")
+# 测试环境用单个环境，开启确定性预测，评测 5 局后退出。
+eval_env = make_atari_env(
+    game, n_envs=1, seed=0, env_kwargs={"render_mode": "human"}
+)
+eval_env = VecFrameStack(eval_env, n_stack=4)
+model = A2C.load(str(checkpoint), env=eval_env)
 
-obs = vec_env.reset()
-while True:
+obs = eval_env.reset()
+episode = 0
+scores = []
+while episode < 5:
     action, _states = model.predict(obs, deterministic=True)
-    obs, rewards, dones, info = vec_env.step(action)
-    vec_env.render("human")
-    if dones:
-        obs = vec_env.reset()
+    obs, rewards, dones, infos = eval_env.step(action)
+    eval_env.render()
+    if dones[0]:
+        episode += 1
+        score = infos[0].get("episode", {}).get("r", rewards[0])
+        scores.append(float(score))
+        print(f"Evaluation episode {episode}/5: reward={score}")
+        obs = eval_env.reset()
+print(f"Mean evaluation reward: {sum(scores) / len(scores):.2f}")
+eval_env.close()
+
 ```
 
 ##### 1.3.4 SB3实现的PPO方式
@@ -1157,8 +1292,6 @@ while True:
 ```
 
 ##### 1.3.5 CleanRL的PPO方法
-
-1.3.1一直没有搞定，很不服气很不爽，看看CleanRL是怎么写的，其实也没有什么帮助，看着代码的主要步骤都一样，但1.3.1就是不收敛。
 
 CleanRL的收敛表现还可以，虽然比SB3的实现要差一点。没有跑完400万时间步，从趋势上看最终应该能收敛。
 
@@ -2491,1616 +2624,7 @@ if __name__ == "__main__":
 
 #### 2.5 实操3：疯狂的赛车
 
-##### 2.5.1 动作控制油门和方向
-
-AI提示词：
-
-```
-我已经装好了pybullet/pytorch/pybullet_data，里面有racecar.urdf资源。
-我想用他们编写一个RL环境（具体的是一个python类），这个环境是这样的：
-1、一个带赛道的地图，赛道边上是墙壁，RL agent控制racecar在赛道上行走，不能开出赛道，撞墙会有惩罚
-2、赛道简单设计：完全封闭，车辆开不出赛道；一端是起点，一端是终点，不要首尾相连。有两个左拐弯，两个右拐弯。
-3、环境的API接口尽量近似gym的环境接口，包括__init__  reset  step  close  _getState等
-4、奖励的设计：碰到障碍物得 -1，两次step之间移动的距离取负数作为奖励以鼓励走最近的路，距离单位用千米或者米让这个奖励的绝对值远小于5。到达指定的一个终点位置就得正奖励+3
-6、每次reset把车辆拉回一个起始位置，例如地图上的(0,0)位置
-7、地图本身不需要作为状态返回，状态包括车辆位置就好，agent应该能够探索最后在神经网络里规避障碍
-8、pytorch+pybullet框架，请加上详细的注释
-9、包括对该类的单元测试代码
-
-请你帮我编写，给出完整的代码方便我拷贝粘贴
-```
-
-让AI写代码的过程，我发现常见的几个AI都搞不定赛道的创建问题，怎么都封闭不了，而且都是隔绝成不连通的几个小方块区域。反复好多次都改不好。最后人工修改代码如下：
-
-```python
-import datetime
-import random
-import time
-
-import numpy as np
-import pybullet as p
-import pybullet_data
-import torch
-import gym
-from gym import spaces
-import gymnasium as gym
-import numpy as np
-from gymnasium import spaces
-from torch.utils.tensorboard import SummaryWriter
-import math
-import imageio
-
-
-class RaceCarEnv(gym.Env):
-   
-    def __init__(self, writer:SummaryWriter, render=False,fps=100):
-        """
-        初始化环境
-        Args:
-            render (bool): 是否开启GUI渲染
-        """
-        super(RaceCarEnv, self).__init__()
-        self.writer = writer
-
-        # 连接物理引擎
-        if render:
-            self.physicsClient = p.connect(p.GUI)
-        else:
-            self.physicsClient = p.connect(p.DIRECT)
-
-        # 设置搜索路径
-        p.setAdditionalSearchPath(pybullet_data.getDataPath())
-        self.fps = 100
-        p.setTimeStep(1/self.fps, physicsClientId=self.physicsClient)
-        p.setRealTimeSimulation(0, physicsClientId=self.physicsClient)
-
-        # 定义动作空间和状态空间
-        self.action_space = spaces.Box(
-            low=np.array([-1, 0]),  # 转向, 油门
-            high=np.array([1, 1]),
-            dtype=np.float32
-        )
-
-        self.observation_space = spaces.Box(
-            low=np.array([-np.inf, -np.inf, -np.inf, -np.inf, -np.pi, -np.pi, -np.pi, -np.inf, -np.inf]),
-            high=np.array([np.inf, np.inf, np.inf, np.inf, np.pi,   np.pi, np.pi, np.inf, np.inf]),
-            dtype=np.float32
-        )
-        '''
-        上面很多维度都是实数域，范围太大，直接输入到神经网络会导致梯度异常。常用的归一化/标准化方法：
-        1. 在线统计观测值的均值和标准差，实现自适应标准化
-        2. 神经网络内部添加归一化层，自动适应输入分布
-        3. 值截断（如限制到[-10, 10]），但可能损失信息
-        4. 对无界值通过tanh压缩到(-1, 1)，需根据物理意义调整缩放系数：
-        '''
-
-        # 环境参数
-        self.max_steps = 10000  # 最大步数
-        self.current_step = 0 #每一回合里的步数计数器
-        self.total_step = 0  #环境运行过程中一直累加的计数器
-        self.car = None
-        self.walls = []
-        self.finish_line = None
-        self.start_pos = [0.5, 0.5,0.1]  # 起点位置
-        self.finish_pos = [14.5, 7.5, 0.1]  # 终点位置
-        self.last_pos = None  # 上一步的位置
-        self.recordVedio = False
-        self.frames = []
-
-        self.coins = [] #中途奖励的金币
-        # 重置环境
-        self.reset()
-
-    def _create_track(self):
-        """创建封闭的S型赛道"""
-        p.resetSimulation()
-        p.setGravity(0, 0, -10)
-
-        # 加载地面和赛车
-        p.loadURDF("plane.urdf")
-        self.car = p.loadURDF("racecar/racecar.urdf", self.start_pos)
-
-        if self.total_step == 3:
-            for j in range(p.getNumJoints(self.car)):
-                info = p.getJointInfo(self.car, j)
-                print(f"Joint {j}: Name={info[1]}, Type={info[2]}, range:{info[8]} to {info[9]}")
-
-        self._add_wall(0,0, 2,0)
-        self._add_wall(0, 0, 0, 4)
-        self._add_wall(2, 0, 2, 2)
-        self._add_wall(0,4, 8,4)
-        self._add_wall(2, 2, 10, 2)
-        self._add_wall(10, 2, 10, 6)
-        self._add_wall(10,6, 15,6)
-
-        self._add_wall(8, 4, 8, 8)
-        self._add_wall(8, 8, 15, 8)
-        self._add_wall(15, 6, 15, 8)
-
-        #赛道中间还有金币，鼓励探索
-        self.coins.append([3 ,3])
-        self.coins.append([9, 5])
-        self.coins.append([11, 7])
-
-    def _add_wall(self, startx, starty, endx, endy):
-        """
-        在(startx,starty)到(endx,endy)之间创建一堵物理墙
-        参数:
-            startx, starty: 起点坐标 (x,y)
-            endx, endy: 终点坐标 (x,y)
-        返回:
-            wall_id: 创建的墙体ID
-        """
-        # 墙体参数
-        thickness = 0.3  # 厚度0.3米
-        height = 0.5  # 高度0.5米
-        mass = 100  # 质量100kg
-
-        # 计算墙体中心位置和长度
-        center_x = (startx + endx) / 2
-        center_y = (starty + endy) / 2
-        length = math.sqrt((endx - startx) ** 2 + (endy - starty) ** 2)
-
-        # 计算墙体朝向角度（弧度）
-        angle = math.atan2(endy - starty, endx - startx)
-
-        # 创建碰撞形状（长方体）
-        wall_collision = p.createCollisionShape(
-            p.GEOM_BOX,
-            halfExtents=[length / 2, thickness / 2, height / 2]
-        )
-
-        # 创建视觉形状（灰色半透明）
-        wall_visual = p.createVisualShape(
-            p.GEOM_BOX,
-            halfExtents=[length / 2, thickness / 2, height / 2],
-            rgbaColor=[0.5, 0.5, 0.5, 0.8]
-        )
-
-        # 创建墙体刚体
-        wall_id = p.createMultiBody(
-            baseMass=mass,
-            baseCollisionShapeIndex=wall_collision,
-            baseVisualShapeIndex=wall_visual,
-            basePosition=[center_x, center_y, height / 2],
-            baseOrientation=p.getQuaternionFromEuler([0, 0, angle])
-        )
-
-        # 设置物理参数（静态墙体）
-        p.changeDynamics(
-            wall_id,
-            -1,
-            lateralFriction=1.0,
-            restitution=0.7,
-            linearDamping=0.5,
-            angularDamping=0.5
-        )
-        self.walls.append(wall_id)
-
-        return wall_id
-
-    def reset(self, seed=None):
-        """重置环境到初始状态"""
-        p.resetSimulation()
-        self._create_track()
-
-        # 重置赛车位置和速度
-        p.resetBasePositionAndOrientation(
-            self.car,
-            self.start_pos,
-            p.getQuaternionFromEuler([0, 0, math.pi/2])
-        )
-        p.resetBaseVelocity(
-            self.car,
-            linearVelocity=[0, 0, 0],
-            angularVelocity=[0, 0, 0]
-        )
-
-        self.current_step = 0
-        self.last_pos = np.array(self.start_pos[:2])  # 只记录x,y坐标
-
-        #抽样录一个回合视频
-        if self.recordVedio and len(self.frames) > 10:
-            imageio.mimsave(f"./racecar_{datetime.datetime.now().strftime('%H%M%S')}.mp4", self.frames, format='FFMPEG', fps=self.fps)
-            self.writer.add_scalar("steps/saveMP4", 1, self.total_step)
-
-        self.frames = []
-        if random.randint(0, 10) < 1:
-            self.recordVedio = True
-        else:
-            self.recordVedio = False
-
-
-
-        # 获取初始状态
-        state = self._get_state()
-        return state,{}
-
-    def step(self, action):
-        """
-        执行一个动作
-        Args:
-            action: [转向, 油门], 值在[-1, 1]之间
-        Returns:
-            state: 新状态
-            reward: 奖励值
-            done: 是否结束
-            info: 额外信息
-        """
-        # 解析动作
-        steer = action[0]  # 转向 -1(左)到1(右)
-        throttle = action[1]  # 油门 -1(倒车)到1(前进)
-
-        # 设置赛车控制
-        self._apply_action(steer, throttle)
-
-        # 步进模拟
-        p.stepSimulation()
-        self.current_step += 1
-        self.total_step += 1
-
-        # 获取新状态
-        state = self._get_state()
-
-        # 计算奖励
-        reward, done = self._compute_reward(state)
-        #记录回合结束的时候的位置
-        if done:
-            self.writer.add_scalar("steps/pos_x", state[0], self.total_step)
-            self.writer.add_scalar("steps/pos_y", state[1], self.total_step)
-
-        # 检查是否超过最大步数
-        truncated = False
-        if self.current_step >= self.max_steps:
-            truncated = True
-
-        if self.recordVedio:
-            # 录制视频
-            rgb = self._render_camera_frame()
-            self.frames.append(rgb)
-
-
-        info = {
-            "steps": self.current_step,
-            "position": state,
-            "is_success": done and reward > 0
-        }
-
-        # 更新最后位置
-        self.last_pos = state[:2]
-
-        return state, reward, done, truncated, info
-
-    def _apply_action(self, steer, throttle):
-        '''
-Joint 0: Name=b'base_link_joint', Type=4, range:0.0 to -1.0
-Joint 1: Name=b'chassis_inertia_joint', Type=4, range:0.0 to -1.0
-Joint 2: Name=b'left_rear_wheel_joint', Type=0, range:0.0 to -1.0
-Joint 3: Name=b'right_rear_wheel_joint', Type=0, range:0.0 to -1.0
-        Joint 4: Name=b'left_steering_hinge_joint', Type=0, range:-1.0 to 1.0
-Joint 5: Name=b'left_front_wheel_joint', Type=0, range:0.0 to -1.0
-        Joint 6: Name=b'right_steering_hinge_joint', Type=0, range:-1.0 to 1.0
-Joint 7: Name=b'right_front_wheel_joint', Type=0, range:0.0 to -1.0
-Joint 8: Name=b'hokuyo_joint', Type=4, range:0.0 to -1.0
-Joint 9: Name=b'zed_camera_joint', Type=4, range:0.0 to -1.0
-Joint 10: Name=b'zed_camera_left_joint', Type=4, range:0.0 to -1.0
-Joint 11: Name=b'zed_camera_right_joint', Type=4, range:0.0 to -1.0
-
-AI说：
-若关节名义范围是[0.0, -1.0]（即默认负向旋转），但设置target_vel=2.0（正值）时：
-物理引擎会尝试按正向旋转驱动关节。
-实际能否达到目标速度取决于max_force和物理约束（如惯性、摩擦等）。
-        '''
-        """应用控制动作到赛车"""
-        # 前轮转向
-        steering_angle = steer   # 限制转向角度
-
-        # 设置转向
-        p.setJointMotorControl2(
-            self.car,
-            4,
-            p.POSITION_CONTROL,
-            targetPosition=-steering_angle
-        )
-        p.setJointMotorControl2(
-            self.car,
-            6,
-            p.POSITION_CONTROL,
-            targetPosition=-steering_angle
-        )
-
-        # 设置驱动轮速度
-        max_force = 100
-        target_vel = throttle * 50  # 控制速度
-
-
-        for wheel in [2, 3, 5,7]:
-            p.setJointMotorControl2(
-                self.car,
-                wheel,
-                p.VELOCITY_CONTROL,
-                targetVelocity=target_vel,
-                force=max_force
-            )
-
-    def _render_camera_frame(self):
-        car_pos, _ = p.getBasePositionAndOrientation(self.car)
-        x, y = car_pos[0], car_pos[1]
-
-        view_matrix = p.computeViewMatrix(
-            cameraEyePosition=[x - 5, y - 5, 5],
-            cameraTargetPosition=[x, y, 0],
-            cameraUpVector=[0, 0, 1]
-        )
-
-        projection_matrix = p.computeProjectionMatrixFOV(
-            fov=60,
-            aspect=320 / 240,
-            nearVal=0.1,
-            farVal=100.0
-        )
-
-        width, height, rgb, _, _ = p.getCameraImage(
-            width=320,
-            height=240,
-            viewMatrix=view_matrix,
-            projectionMatrix=projection_matrix,
-            renderer=p.ER_BULLET_HARDWARE_OPENGL
-        )
-
-        rgb_array = np.reshape(rgb, (height, width, 4))[:, :, :3].astype(np.uint8)
-        return rgb_array
-
-    def _get_state(self):
-        """获取当前状态（车辆位置、速度和转向关节状态）"""
-        # 1. 获取车辆位置（x,y）
-        pos, _ = p.getBasePositionAndOrientation(self.car)
-        position = np.array(pos[:2])  # 只取x,y坐标
-
-        # 2. 获取车辆速度（x,y方向）
-        linear_vel, _ = p.getBaseVelocity(self.car)
-        velocity = np.array(linear_vel[:2])  # 只取x,y方向速度
-
-        # 3 获取小车的朝向：
-        pos, orn = p.getBasePositionAndOrientation(self.car)
-        euler = p.getEulerFromQuaternion(orn)
-        heading = euler[2]
-
-        # 4. 获取转向关节状态（前轮两个关节）
-        # 获取转向关节角度（前轮两个关节）
-        steering_angle1 = p.getJointState(self.car, 4)[0]  # 第一个转向关节
-        steering_angle2 = p.getJointState(self.car, 6)[0]  # 第二个转向关节
-
-        # 获取转向关节角速度
-        steering_vel1 = p.getJointState(self.car, 4)[1]  # 第一个转向关节角速度
-        steering_vel2 = p.getJointState(self.car, 6)[1]  # 第二个转向关节角速度
-
-        # 合并所有状态信息
-        state = np.concatenate([
-            position,  # 车辆位置 (x,y)
-            velocity,  # 车辆速度 (vx,vy)
-            [heading],
-            [steering_angle1],  # 第一个转向关节角度
-            [steering_angle2],  # 第二个转向关节角度
-            [steering_vel1],  # 第一个转向关节角速度
-            [steering_vel2]  # 第二个转向关节角速度
-        ], dtype=np.float32)
-
-        #抽样打印一下状态信息，以观察值的范围
-        if self.total_step > 1000 and self.total_step < 1002:
-            print("state sample:", state)
-
-        return state
-
-    def _compute_reward(self, state):
-        """计算奖励"""
-        # 参考 bipedalwalker的设计，因为 bipedalwalker 这个task能够很好的收敛，所以参考它比较有信心
-
-        done = False
-        reward = 0
-
-        # 1. 检查是否撞墙
-        contact_points = p.getContactPoints(self.car)
-        if contact_points:
-            for point in contact_points:
-                if point[2] in self.walls:  # 检查是否与墙壁碰撞, point[2]:body unique id of body B
-                    reward =  -1 # 撞墙惩罚
-                    done = True
-                    self.writer.add_scalar("steps/hitWall", 1, self.total_step)
-                    return reward, done
-
-        # 2. 检查是否到达终点
-        finish_distance = np.linalg.norm(state[:2] - np.array(self.finish_pos[:2]))
-        if finish_distance < 1.0:  # 接近终点
-            reward = +3  # 到达终点奖励
-            done = True
-            self.writer.add_scalar("steps/reachGoal", 1, self.total_step)
-            return  reward, done
-
-        '''# 3. 检查是否获得金币
-        if self.coins:
-            for coin in self.coins:
-                distance = np.linalg.norm(state[:2] - np.array(coin))
-                if distance <  1.0:
-                    reward += 0.3
-                    self.coins.remove(coin)
-                    self.writer.add_scalar("steps/hitCoin", 1, self.total_step)
-                    break'''
-
-        # 4. 移动距离奖励 (鼓励远离出发点)
-        # 这里的计算不具备普适性，是利用了地图上赛道的特别形状，只适用于特例
-        distance_new = np.linalg.norm(state[:2] - np.array([0,0]) )
-        distance_prev = np.linalg.norm(self.last_pos - np.array([0, 0]))
-        if abs(distance_new - distance_prev) < (5e-3): #不动或者很低速度的移动，处罚
-            distance_penalty = -0.1
-        else:
-            distance_penalty = (distance_new - distance_prev) #鼓励远离出发点
-        reward += distance_penalty
-        if self.total_step % 100 == 0:
-            self.writer.add_scalar("steps/distancePenalty", distance_penalty, self.total_step)
-
-        '''
-        # 5. 耗时负奖励（鼓励最快到达终点，时间要短）
-        # 60s内到达的话，那么每个step
-        time_penalty = -3.0 / (60*self.fps)
-        reward += time_penalty
-        if self.total_step % 100 == 0:
-            self.writer.add_scalar("steps/timePenalty", time_penalty, self.total_step)
-        '''
-
-        return reward, done
-
-    def render(self, mode='human'):
-        """渲染环境"""
-        pass  # PyBullet会自动处理渲染
-
-    def close(self):
-        """关闭环境"""
-        p.disconnect()
-
-```
-
-因为这个代码是遵从Gym的环境标准接口，所以可以直接用SB3里的RL库直接训练。因为动作是连续的，所以用SAC算法：
-
-```python
-import datetime
-from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize, VecMonitor
-from stable_baselines3.common.env_checker import check_env
-from racecar_env import RaceCarEnv
-from stable_baselines3 import SAC
-from torch.utils.tensorboard import SummaryWriter
-
-writer = SummaryWriter(log_dir=f"logs/RaceCarEnv_{datetime.datetime.now().strftime('%y%m%d_%H%M%S')}")
-env = RaceCarEnv(writer, render=False)
-# It will check your custom environment and output additional warnings if needed
-check_env(env)
-
-env = DummyVecEnv([lambda: env])
-env = VecNormalize(env, norm_obs=True, norm_reward=False, clip_obs=10.0) #对环境的输出（观测、奖励）进行归一化标准化
-env = VecMonitor(env)
-
-# 2. 初始化PPO算法
-model = SAC("MlpPolicy", env, verbose=1, tensorboard_log=f"logs/", ent_coef='auto_0.3',
-            policy_kwargs=dict( log_std_init=0.5) )
-
-# 3. 训练10,000步
-model.learn(total_timesteps=2_000_000)
-
-# 4. 测试训练结果
-obs, _ = env.reset()
-for _ in range(100):
-    action, _ = model.predict(obs)
-    obs, reward, done, _, _ = env.step(action)
-    if done:
-        break
-env.close()
-```
-
-没有收敛，小车在10万步的时候就学会了第一个右拐弯，但就是历经200万步都学不会第二个左拐弯，后面还有一个右拐弯...
-
-我已经降低难度，增加了远离出发点的奖励，如果奖励很稀疏，情况只会更糟糕。
-
-[视频在此](img/RL/racecar_101954.mp4)
-
-![image-20250601105938756](img/RL/image-20250601105938756.png)
-
-##### 2.5.2 动作只控制方向
-
-我简化上面的环境，让赛车任务更简单：
-
-1. 动作只有一维：方向盘，取值范围 [-1， 1]，油门踏板焊死为0.1，速度不快
-2. reward稠密，每次都返回一个和距离相关的正的奖励，不反馈负的奖励，是参考cartpole。负的也有道理，可以参考pendulum。
-
-而且，我对SAC算法增加了action_noise，希望能增加探索。
-
-40万步运行下来，同2.5的结果，不会拐第二个弯。我觉得地图信息没有输入给DRL网络，是影响收敛的一个重要原因，毕竟地图线路稍微有些复杂。
-
-```python
-import datetime
-import random
-import time
-import numpy
-
-import pybullet as p
-import pybullet_data
-import gymnasium as gym
-import numpy as np
-from gymnasium import spaces
-from torch.utils.tensorboard import SummaryWriter
-import math
-import imageio
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import torch.optim as optim
-from torch.distributions import Categorical
-import pygame
-
-
-
-class RaceCarEnv(gym.Env):
-    
-    def __init__(self, writer:SummaryWriter, render=False,fps=20):
-        # 检测是否在并行环境中运行
-        if hasattr(self, 'metadata') and 'is_vector_env' in self.metadata and self.metadata['is_vector_env']:
-            raise RuntimeError(
-                "RaceCarEnv does not support parallel execution with SB3 VecEnv. "
-                "Please use a single instance of the environment."
-            )
-        super(RaceCarEnv, self).__init__()
-        self.writer = writer
-
-
-        # 连接物理引擎
-        if render:
-            self.physicsClient = p.connect(p.GUI)
-        else:
-            self.physicsClient = p.connect(p.DIRECT)
-
-        # 设置搜索路径
-        p.setAdditionalSearchPath(pybullet_data.getDataPath())
-        self.fps = fps
-        p.setTimeStep(1/self.fps, physicsClientId=self.physicsClient)
-        p.setRealTimeSimulation(0, physicsClientId=self.physicsClient)
-
-        # 定义动作空间和状态空间
-        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(), dtype=np.float32) #只定义转向，速度默认
-
-        self.observation_space = spaces.Box(
-            low=np.array([-np.inf, -np.inf, -np.inf, -np.inf, -np.pi, -np.pi, -np.pi, -np.inf, -np.inf]),
-            high=np.array([np.inf, np.inf, np.inf, np.inf, np.pi,   np.pi, np.pi, np.inf, np.inf]),
-            dtype=np.float32
-        )
-
-        # 环境参数
-        self.max_steps = 1_000  # 最大步数
-        self.current_step = 0 #每一回合里的步数计数器
-        self.total_step = 0  #环境运行过程中一直累加的计数器
-        self.car = None
-        self.walls = []
-        self.finish_line = None
-        self.start_pos = [0.5, 0.5,0.1]  # 起点位置
-        self.finish_pos = [14.5, 7.5, 0.1]  # 终点位置
-        self.last_pos = None  # 上一步的位置
-        self.recordVedio = False
-        self.frames = []
-        self.prev_state = None
-
-        self.coins = [] #中途奖励的金币
-        # 重置环境
-        self.reset()
-
-    def _create_track(self):
-        """创建封闭的S型赛道"""
-        p.resetSimulation()
-        p.setGravity(0, 0, -10)
-
-        # 加载地面和赛车
-        p.loadURDF("plane.urdf")
-        self.car = p.loadURDF("racecar/racecar.urdf", self.start_pos)
-
-        if self.total_step == 3:
-            for j in range(p.getNumJoints(self.car)):
-                info = p.getJointInfo(self.car, j)
-                print(f"Joint {j}: Name={info[1]}, Type={info[2]}, range:{info[8]} to {info[9]}")
-
-        self._add_wall(0,0, 2,0)
-        self._add_wall(0, 0, 0, 4)
-        self._add_wall(2, 0, 2, 2)
-        self._add_wall(0,4, 8,4)
-        self._add_wall(2, 2, 10, 2)
-        self._add_wall(10, 2, 10, 6)
-        self._add_wall(10,6, 15,6)
-
-        self._add_wall(8, 4, 8, 8)
-        self._add_wall(8, 8, 15, 8)
-        self._add_wall(15, 6, 15, 8)
-
-        #赛道中间还有金币，鼓励探索
-        self.coins.append([3 ,3])
-        self.coins.append([9, 5])
-        self.coins.append([11, 7])
-
-    def _add_wall(self, startx, starty, endx, endy):
-        """
-        在(startx,starty)到(endx,endy)之间创建一堵物理墙
-        参数:
-            startx, starty: 起点坐标 (x,y)
-            endx, endy: 终点坐标 (x,y)
-        返回:
-            wall_id: 创建的墙体ID
-        """
-        # 墙体参数
-        thickness = 0.3  # 厚度0.3米
-        height = 0.5  # 高度0.5米
-        mass = 100  # 质量100kg
-
-        # 计算墙体中心位置和长度
-        center_x = (startx + endx) / 2
-        center_y = (starty + endy) / 2
-        length = math.sqrt((endx - startx) ** 2 + (endy - starty) ** 2)
-
-        # 计算墙体朝向角度（弧度）
-        angle = math.atan2(endy - starty, endx - startx)
-
-        # 创建碰撞形状（长方体）
-        wall_collision = p.createCollisionShape(
-            p.GEOM_BOX,
-            halfExtents=[length / 2, thickness / 2, height / 2]
-        )
-
-        # 创建视觉形状（灰色半透明）
-        wall_visual = p.createVisualShape(
-            p.GEOM_BOX,
-            halfExtents=[length / 2, thickness / 2, height / 2],
-            rgbaColor=[0.5, 0.5, 0.5, 0.8]
-        )
-
-        # 创建墙体刚体
-        wall_id = p.createMultiBody(
-            baseMass=mass,
-            baseCollisionShapeIndex=wall_collision,
-            baseVisualShapeIndex=wall_visual,
-            basePosition=[center_x, center_y, height / 2],
-            baseOrientation=p.getQuaternionFromEuler([0, 0, angle])
-        )
-
-        # 设置物理参数（静态墙体）
-        p.changeDynamics(
-            wall_id,
-            -1,
-            lateralFriction=1.0,
-            restitution=0.7,
-            linearDamping=0.5,
-            angularDamping=0.5
-        )
-        self.walls.append(wall_id)
-
-        return wall_id
-
-
-
-    def reset(self, seed=None):
-        """重置环境到初始状态"""
-        global  steer
-        global  throttle
-        steer = 0
-        throttle = 0
-
-        p.resetSimulation()
-        self._create_track()
-
-        # 重置赛车位置和速度
-        p.resetBasePositionAndOrientation(
-            self.car,
-            self.start_pos,
-            p.getQuaternionFromEuler([0, 0, math.pi/2])
-        )
-        p.resetBaseVelocity(
-            self.car,
-            linearVelocity=[0, 0, 0],
-            angularVelocity=[0, 0, 0]
-        )
-
-        self.current_step = 0
-        self.last_pos = np.array(self.start_pos[:2])  # 只记录x,y坐标
-
-        #抽样录一个回合视频
-        if self.recordVedio and len(self.frames) > 10:
-            imageio.mimsave(f"./logs/racecar_{datetime.datetime.now().strftime('%H%M%S')}.mp4", self.frames, format='FFMPEG', fps=self.fps)
-            self.writer.add_scalar("steps/saveMP4", 1, self.total_step)
-
-        self.frames = []
-        if random.randint(0, 40) < 1:
-            self.recordVedio = True
-        else:
-            self.recordVedio = False
-
-        self._apply_action(0, 0.1)
-
-        # 获取初始状态
-        state = self._get_state()
-        self.prev_state = state
-        return state,{}
-
-    def step(self, action):
-
-        steer = action  # 转向 -1(左)到1(右)
-        throttle = 0.1  # 油门 -1(倒车)到1(前进)
-
-        # 设置赛车控制
-        self._apply_action(steer, throttle)
-
-        # 步进模拟
-        p.stepSimulation()
-        self.current_step += 1
-        self.total_step += 1
-
-        # 获取新状态
-        state = self._get_state()
-
-        # 计算奖励
-        external_reward, done = self._compute_reward(state)
-        #记录回合结束的时候的位置
-        if done:
-            self.writer.add_scalar("steps/pos_x", state[0], self.total_step)
-            self.writer.add_scalar("steps/pos_y", state[1], self.total_step)
-
-        # 检查是否超过最大步数
-        truncated = False
-        if self.current_step >= self.max_steps:
-            truncated = True
-
-        if self.recordVedio:
-            # 录制视频
-            rgb = self._render_camera_frame()
-            self.frames.append(rgb)
-
-
-        reward = external_reward
-        if self.total_step % 100 == 0:
-            self.writer.add_scalar("steps/external_reward", external_reward, self.total_step)
-
-
-        info = {
-            "steps": self.current_step,
-            "position": state[:2],
-            "is_success": done and external_reward > 0
-        }
-
-        self.prev_state = state
-        # 更新最后位置
-        self.last_pos = state[:2]
-
-        return state, reward, done, truncated, info
-
-    def _apply_action(self, steer, throttle):
-        '''
-Joint 0: Name=b'base_link_joint', Type=4, range:0.0 to -1.0
-Joint 1: Name=b'chassis_inertia_joint', Type=4, range:0.0 to -1.0
-Joint 2: Name=b'left_rear_wheel_joint', Type=0, range:0.0 to -1.0
-Joint 3: Name=b'right_rear_wheel_joint', Type=0, range:0.0 to -1.0
-        Joint 4: Name=b'left_steering_hinge_joint', Type=0, range:-1.0 to 1.0
-Joint 5: Name=b'left_front_wheel_joint', Type=0, range:0.0 to -1.0
-        Joint 6: Name=b'right_steering_hinge_joint', Type=0, range:-1.0 to 1.0
-Joint 7: Name=b'right_front_wheel_joint', Type=0, range:0.0 to -1.0
-Joint 8: Name=b'hokuyo_joint', Type=4, range:0.0 to -1.0
-Joint 9: Name=b'zed_camera_joint', Type=4, range:0.0 to -1.0
-Joint 10: Name=b'zed_camera_left_joint', Type=4, range:0.0 to -1.0
-Joint 11: Name=b'zed_camera_right_joint', Type=4, range:0.0 to -1.0
-
-AI说：
-若关节名义范围是[0.0, -1.0]（即默认负向旋转），但设置target_vel=2.0（正值）时：
-物理引擎会尝试按正向旋转驱动关节。
-实际能否达到目标速度取决于max_force和物理约束（如惯性、摩擦等）。
-        '''
-        """应用控制动作到赛车"""
-        # 前轮转向
-        steering_angle = steer   # 限制转向角度
-
-        # 设置转向
-        p.setJointMotorControl2(
-            self.car,
-            4,
-            p.POSITION_CONTROL,
-            targetPosition=-steering_angle
-        )
-        p.setJointMotorControl2(
-            self.car,
-            6,
-            p.POSITION_CONTROL,
-            targetPosition=-steering_angle
-        )
-
-        # 设置驱动轮速度
-        max_force = 100
-        target_vel = throttle * 50  # 控制速度
-
-
-        for wheel in [2, 3, 5,7]:
-            p.setJointMotorControl2(
-                self.car,
-                wheel,
-                p.VELOCITY_CONTROL,
-                targetVelocity=target_vel,
-                force=max_force
-            )
-
-    def _render_camera_frame(self):
-        car_pos, _ = p.getBasePositionAndOrientation(self.car)
-        x, y = car_pos[0], car_pos[1]
-
-        view_matrix = p.computeViewMatrix(
-            cameraEyePosition=[x - 5, y - 5, 5],
-            cameraTargetPosition=[x, y, 0],
-            cameraUpVector=[0, 0, 1]
-        )
-
-        projection_matrix = p.computeProjectionMatrixFOV(
-            fov=60,
-            aspect=320 / 240,
-            nearVal=0.1,
-            farVal=100.0
-        )
-
-        width, height, rgb, _, _ = p.getCameraImage(
-            width=320,
-            height=240,
-            viewMatrix=view_matrix,
-            projectionMatrix=projection_matrix,
-            renderer=p.ER_BULLET_HARDWARE_OPENGL
-        )
-
-        rgb_array = np.reshape(rgb, (height, width, 4))[:, :, :3].astype(np.uint8)
-        return rgb_array
-
-    def _get_state(self):
-        """获取当前状态（车辆位置、速度和转向关节状态）"""
-        # 1. 获取车辆位置（x,y）
-        pos, _ = p.getBasePositionAndOrientation(self.car)
-        position = np.array(pos[:2])  # 只取x,y坐标
-
-        # 2. 获取车辆速度（x,y方向）
-        linear_vel, _ = p.getBaseVelocity(self.car)
-        velocity = np.array(linear_vel[:2])  # 只取x,y方向速度
-
-        # 3 获取小车的朝向：
-        pos, orn = p.getBasePositionAndOrientation(self.car)
-        euler = p.getEulerFromQuaternion(orn)
-        heading = euler[2]
-
-        # 4. 获取转向关节状态（前轮两个关节）
-        # 获取转向关节角度（前轮两个关节）
-        steering_angle1 = p.getJointState(self.car, 4)[0]  # 第一个转向关节
-        steering_angle2 = p.getJointState(self.car, 6)[0]  # 第二个转向关节
-
-        # 获取转向关节角速度
-        steering_vel1 = p.getJointState(self.car, 4)[1]  # 第一个转向关节角速度
-        steering_vel2 = p.getJointState(self.car, 6)[1]  # 第二个转向关节角速度
-
-        # 合并所有状态信息
-        state = np.concatenate([
-            position,  # 车辆位置 (x,y)
-            velocity,  # 车辆速度 (vx,vy)
-            [heading],
-            [steering_angle1],  # 第一个转向关节角度
-            [steering_angle2],  # 第二个转向关节角度
-            [steering_vel1],  # 第一个转向关节角速度
-            [steering_vel2]  # 第二个转向关节角速度
-        ], dtype=np.float32)
-
-        #抽样打印一下状态信息，以观察值的范围
-        if self.total_step > 1000 and self.total_step < 1002:
-            print("state sample:", state)
-
-        return state
-
-    def _compute_reward(self, state):
-        """计算奖励"""
-        # 参考 bipedalwalker的设计，因为 bipedalwalker 这个task能够很好的收敛，所以参考它比较有信心
-
-        done = False
-        reward = 0
-
-        # 1. 检查是否撞墙
-        contact_points = p.getContactPoints(self.car)
-        if contact_points:
-            for point in contact_points:
-                if point[2] in self.walls:  # 检查是否与墙壁碰撞, point[2]:body unique id of body B
-                    reward =  -1 # 撞墙惩罚
-                    done = True
-                    self.writer.add_scalar("steps/hitWall", 1, self.total_step)
-                    print('hit wall')
-                    return reward, done
-
-        # 2. 检查是否到达终点
-        finish_distance = np.linalg.norm(state[:2] - np.array(self.finish_pos[:2]))
-        if finish_distance < 2.0:  # 接近终点
-            reward = +3  # 到达终点奖励
-            done = True
-            self.writer.add_scalar("steps/reachGoal", 1, self.total_step)
-            print('goal')
-            return  reward, done
-        # 3. 按照距离给出稠密的奖励
-        else:
-            reward = 1 / (1 + finish_distance)
-
-        return reward, done
-
-    def render(self, mode='human'):
-        """渲染环境"""
-        pass  # PyBullet会自动处理渲染
-
-    def close(self):
-        """关闭环境"""
-        p.disconnect()
-```
-
-##### 2.5.3 安插锚点进行逐步引导
-
-PPO能够有一定比例的成功，最高88%（另外一次，不是图片中的一次），但是不稳定。
-
-本来加了全局地图输入，后来为了训练更快，所以去掉了。1500万步其实训练不算多，因为每一个回合就需要1500步左右，1万个回合的训练而已。
-
-[-1,1]这样的控制方向的连续动作空间，还是比常见的上下左右离散移动动作走网格化迷宫要难收敛很多。我理解是动作和结果的归因比较难、不直接吧。毕竟在腾讯开悟的128x128的网格化迷宫里，固定的终点是很容易收敛到100%的。
-
-![image-20250811191453490](img/RL/image-20250811191453490.png)
-
-PPO算法中各锚点的成功率：
-
-```
-anchor achieve suc rate:[0.959, 0.349, 0.179, 0.179]
-```
-
-而SAC算法跑了300万步也没有什么成功过一次，估计不能收敛，就停止训练了。此时各锚点的成功率：
-
-```
-anchor achieve suc rate:[0.829, 0.219, 0.0, 0.0]
-```
-
-
-
-```python
-import datetime
-import random
-import time
-import numpy
-
-import pybullet as p
-import pybullet_data
-import gymnasium as gym
-import numpy as np
-from gymnasium import spaces
-import math
-import imageio
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import torch.optim as optim
-from torch.distributions import Categorical
-import pygame
-from wandb.sdk import finish
-from collections import deque
-
-# 赛道对应的地图
-static_map=np.array([
-    [1,1, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0], # 0
-    [1,1, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0], # 1
-
-    [1,1, 1,1,1,1, 1,1,1,1, 0,0,0,0, 0],
-    [1,1, 1,1,1,1, 1,1,1,1, 0,0,0,0, 0],
-
-    [0,0, 0,0,0,0, 0,0,1,1, 0,0,0,0, 0],
-    [0,0, 0,0,0,0, 0,0,1,1, 0,0,0,0, 0],
-
-    [0,0, 0,0,0,0, 0,0,1,1, 1,1,1,1, 1],
-    [0,0, 0,0,0,0, 0,0,1,1, 1,1,1,1, 1], # 7
-
-    [0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0],
-    [0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0],
-    [0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0],
-    [0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0],
-    [0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0],
-    [0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0],
-    [0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0],
-
-])
-
-# 去掉了SummaryWriter，是因为它不能序列化存储，导致不能用并发环境
-class RaceCarEnv(gym.Env):
-    """
-    赛车强化学习环境，基于PyBullet和PyTorch实现
-    环境特点：
-    - 包含一个封闭赛道，有墙壁边界
-    - 赛车需要从起点到终点，避免撞墙
-    - 奖励设计：撞墙惩罚-1，移动距离负奖励，到达终点+3
-    - 状态空间：车辆位置
-    - 动作空间：转向和油门控制
-    """
-
-    def __init__(self, render=False,fps=20):
-
-        super(RaceCarEnv, self).__init__()
-        #self.writer = writer
-
-
-        # 连接物理引擎
-        if render:
-            self.physicsClient = p.connect(p.GUI)
-        else:
-            self.physicsClient = p.connect(p.DIRECT)
-
-        # 设置搜索路径
-        p.setAdditionalSearchPath(pybullet_data.getDataPath())
-        self.fps = fps
-        p.setTimeStep(1/self.fps, physicsClientId=self.physicsClient)
-        p.setRealTimeSimulation(0, physicsClientId=self.physicsClient)
-
-        # 定义动作空间和状态空间
-        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(), dtype=np.float32) #只定义转向，速度默认
-
-        '''self.observation_space = spaces.Box(
-            low=np.array([-np.inf, -np.inf, -np.inf, -np.inf, -np.pi, -np.pi, -np.pi, -np.inf, -np.inf]),
-            high=np.array([np.inf, np.inf, np.inf, np.inf, np.pi,   np.pi, np.pi, np.inf, np.inf]),
-            dtype=np.float32
-        )'''
-
-
-
-        self.observation_space = spaces.Dict({
-            "structured": spaces.Box(
-                low=np.array([-np.inf, -np.inf, -np.inf, -np.inf, -np.pi, -np.pi, -np.pi, -np.inf, -np.inf, 0, 0, -15, -15,    0, 0, 0, 0]),
-                high=np.array([np.inf, np.inf, np.inf, np.inf, np.pi, np.pi, np.pi, np.inf, np.inf, 15, 15, 15,15,    15, 15, 15,15 ]),
-                dtype=np.float32
-            ),
-            "map": spaces.Box(low=0, high=1, shape=(1, 15, 15), dtype=np.float32)  # 1 channel map
-        })
-
-        # 环境参数
-        self.max_steps = 2_000  # 最大步数
-        self.current_step = 0 #每一回合里的步数计数器
-        self.total_step = 0  #环境运行过程中一直累加的计数器
-        self.car = None
-        self.walls = []
-        self.start_pos = [0.5, 0.5,0.1]  # 起点位置
-        self.terminal_pos = [13.5, 7.5, 0.1]  # 终点位置
-        self.recordVedio = False
-        self.frames = []
-        self.prev_state = None
-
-        #使用锚点引导到最终目标
-        self.anchors = []
-        self.anchors.append(np.array([8.5, 3.5, 0.1]) )
-        self.anchors.append(np.array([8.5, 6.5, 0.1]) )
-        self.anchors.append(np.array([11.5, 6.5, 0.1]) )
-        self.anchors.append(np.array([13.5, 7.5, 0.1]) )
-        #最近100个回合，锚点是否到达的记录
-        #self.anchor_achieved_rec = [deque(maxlen=100)]*len(self.anchors) # 这样是有问题的，四个deque是同一个实例
-        self.anchor_achieved_rec = [deque(maxlen=100) for _ in range(len(self.anchors))] #这样就是独立的四个deque实例
-
-        # 重置环境
-        self.reset()
-
-    def _create_track(self):
-        """创建封闭的S型赛道"""
-        p.resetSimulation()
-        p.setGravity(0, 0, -10)
-
-        # 加载地面和赛车
-        p.loadURDF("plane.urdf")
-        self.car = p.loadURDF("racecar/racecar.urdf", self.start_pos)
-
-        if self.total_step == 3:
-            for j in range(p.getNumJoints(self.car)):
-                info = p.getJointInfo(self.car, j)
-                print(f"Joint {j}: Name={info[1]}, Type={info[2]}, range:{info[8]} to {info[9]}")
-
-        self._add_wall(0,0, 2,0)
-        self._add_wall(0, 0, 0, 4)
-        self._add_wall(2, 0, 2, 2)
-        self._add_wall(0,4, 8,4)
-        self._add_wall(2, 2, 10, 2)
-        self._add_wall(10, 2, 10, 6)
-        self._add_wall(10,6, 15,6)
-
-        self._add_wall(8, 4, 8, 8)
-        self._add_wall(8, 8, 15, 8)
-        self._add_wall(15, 6, 15, 8)
-
-
-
-    def _add_wall(self, startx, starty, endx, endy):
-        """
-        在(startx,starty)到(endx,endy)之间创建一堵物理墙
-        参数:
-            startx, starty: 起点坐标 (x,y)
-            endx, endy: 终点坐标 (x,y)
-        返回:
-            wall_id: 创建的墙体ID
-        """
-        # 墙体参数
-        thickness = 0.3  # 厚度0.3米
-        height = 0.5  # 高度0.5米
-        mass = 100  # 质量100kg
-
-        # 计算墙体中心位置和长度
-        center_x = (startx + endx) / 2
-        center_y = (starty + endy) / 2
-        length = math.sqrt((endx - startx) ** 2 + (endy - starty) ** 2)
-
-        # 计算墙体朝向角度（弧度）
-        angle = math.atan2(endy - starty, endx - startx)
-
-        # 创建碰撞形状（长方体）
-        wall_collision = p.createCollisionShape(
-            p.GEOM_BOX,
-            halfExtents=[length / 2, thickness / 2, height / 2]
-        )
-
-        # 创建视觉形状（灰色半透明）
-        wall_visual = p.createVisualShape(
-            p.GEOM_BOX,
-            halfExtents=[length / 2, thickness / 2, height / 2],
-            rgbaColor=[0.5, 0.5, 0.5, 0.8]
-        )
-
-        # 创建墙体刚体
-        wall_id = p.createMultiBody(
-            baseMass=mass,
-            baseCollisionShapeIndex=wall_collision,
-            baseVisualShapeIndex=wall_visual,
-            basePosition=[center_x, center_y, height / 2],
-            baseOrientation=p.getQuaternionFromEuler([0, 0, angle])
-        )
-
-        # 设置物理参数（静态墙体）
-        p.changeDynamics(
-            wall_id,
-            -1,
-            lateralFriction=1.0,
-            restitution=0.7,
-            linearDamping=0.5,
-            angularDamping=0.5
-        )
-        self.walls.append(wall_id)
-
-        return wall_id
-
-
-
-    def reset(self, seed=None):
-        """重置环境到初始状态"""
-        global  steer
-        global  throttle
-        steer = 0
-        throttle = 0
-
-        p.resetSimulation()
-        self._create_track()
-
-        # 重置赛车位置和速度
-        p.resetBasePositionAndOrientation(
-            self.car,
-            self.start_pos,
-            p.getQuaternionFromEuler([0, 0, math.pi/2])
-        )
-        p.resetBaseVelocity(
-            self.car,
-            linearVelocity=[0, 0, 0],
-            angularVelocity=[0, 0, 0]
-        )
-
-        self.current_step = 0
-
-        #抽样录一个回合视频
-        if self.recordVedio and len(self.frames) > 10:
-            imageio.mimsave(f"./logs/racecar_{datetime.datetime.now().strftime('%H%M%S')}.mp4", self.frames, format='FFMPEG', fps=self.fps)
-            #self.writer.add_scalar("steps/saveMP4", 1, self.total_step)
-
-        self.frames = []
-        if random.randint(0, 100) < 1:
-            self.recordVedio = True
-        else:
-            self.recordVedio = False
-
-        #从第一个锚点开始作为到达的目标
-        self.finish_pos = self.anchors[0]
-        # 每个回合开始，都有四个锚点要去达成
-        # 默认这四个锚点都失败，成功到达的时候修改结果为1
-        for i in range(len(self.anchor_achieved_rec)):
-            self.anchor_achieved_rec[i].append(0)
-
-        self._apply_action(0, 0.1)
-
-        # 获取初始状态
-        state = self._get_state()
-        self.prev_state = state
-
-        # 把车的位置在地图上标注出来
-        tmpmap = static_map.copy()
-        tmpmap[int(state[1]), int(state[0])] = 2
-        tmpmap[ int(self.finish_pos[1]), int(self.finish_pos[0]) ] = 3
-        tmpmap = tmpmap / 3
-
-        dict_stat = {
-            "structured": state,
-            'map': tmpmap.reshape(1, 15, 15),
-        }
-        return dict_stat,{}
-
-    def step(self, action):
-
-        steer = action  # 转向 -1(左)到1(右)
-        throttle = 0.1  # 油门 -1(倒车)到1(前进)
-
-        self._apply_action(steer, throttle)
-
-        # 步进模拟
-        p.stepSimulation()
-        self.current_step += 1
-        self.total_step += 1
-
-        # 获取新状态
-        state = self._get_state()
-
-        # 计算奖励
-        external_reward, done = self._compute_reward(state)
-        #记录回合结束的时候的位置
-        '''if done:
-            self.writer.add_scalar("steps/pos_x", state[0]*15, self.total_step)
-            self.writer.add_scalar("steps/pos_y", state[1]*15, self.total_step)'''
-
-
-        # 检查是否超过最大步数
-        truncated = False
-        if self.current_step >= self.max_steps:
-            truncated = True
-            external_reward = -5
-
-        if self.recordVedio:
-            # 录制视频
-            rgb = self._render_camera_frame()
-            self.frames.append(rgb)
-
-
-
-        reward = external_reward
-        '''if self.total_step % 97 == 0:
-            self.writer.add_scalar("steps/external_reward", external_reward, self.total_step)'''
-
-
-        info = {
-            "steps": self.current_step,
-            "position": state[:2],
-            "is_success": done and external_reward > 0
-        }
-
-        self.prev_state = state
-
-
-        # 把车的位置在地图上标注出来
-        tmpmap = static_map.copy() #type:np.ndarray
-        tmpmap[int(state[1]), int(state[0])] = 2
-        tmpmap[ int(self.finish_pos[1]), int(self.finish_pos[0]) ] = 3
-        tmpmap = tmpmap / 3
-
-        dict_stat = {
-            "structured":state,
-            'map': tmpmap.reshape(1, 15, 15),
-        }
-
-        return dict_stat, reward, done, truncated, info
-
-    def _apply_action(self, steer, throttle):
-        '''
-Joint 0: Name=b'base_link_joint', Type=4, range:0.0 to -1.0
-Joint 1: Name=b'chassis_inertia_joint', Type=4, range:0.0 to -1.0
-Joint 2: Name=b'left_rear_wheel_joint', Type=0, range:0.0 to -1.0
-Joint 3: Name=b'right_rear_wheel_joint', Type=0, range:0.0 to -1.0
-        Joint 4: Name=b'left_steering_hinge_joint', Type=0, range:-1.0 to 1.0
-Joint 5: Name=b'left_front_wheel_joint', Type=0, range:0.0 to -1.0
-        Joint 6: Name=b'right_steering_hinge_joint', Type=0, range:-1.0 to 1.0
-Joint 7: Name=b'right_front_wheel_joint', Type=0, range:0.0 to -1.0
-Joint 8: Name=b'hokuyo_joint', Type=4, range:0.0 to -1.0
-Joint 9: Name=b'zed_camera_joint', Type=4, range:0.0 to -1.0
-Joint 10: Name=b'zed_camera_left_joint', Type=4, range:0.0 to -1.0
-Joint 11: Name=b'zed_camera_right_joint', Type=4, range:0.0 to -1.0
-
-AI说：
-若关节名义范围是[0.0, -1.0]（即默认负向旋转），但设置target_vel=2.0（正值）时：
-物理引擎会尝试按正向旋转驱动关节。
-实际能否达到目标速度取决于max_force和物理约束（如惯性、摩擦等）。
-        '''
-        """应用控制动作到赛车"""
-        # 前轮转向
-        steering_angle = steer   # 限制转向角度
-
-        # 设置转向
-        p.setJointMotorControl2(
-            self.car,
-            4,
-            p.POSITION_CONTROL,
-            targetPosition=-steering_angle
-        )
-        p.setJointMotorControl2(
-            self.car,
-            6,
-            p.POSITION_CONTROL,
-            targetPosition=-steering_angle
-        )
-
-        # 设置驱动轮速度
-        max_force = 100
-        target_vel = throttle * 50  # 控制速度
-
-
-        for wheel in [2, 3, 5,7]:
-            p.setJointMotorControl2(
-                self.car,
-                wheel,
-                p.VELOCITY_CONTROL,
-                targetVelocity=target_vel,
-                force=max_force
-            )
-
-    def _render_camera_frame(self):
-        car_pos, _ = p.getBasePositionAndOrientation(self.car)
-        x, y = car_pos[0], car_pos[1]
-
-        view_matrix = p.computeViewMatrix(
-            cameraEyePosition=[x - 5, y - 5, 5],
-            cameraTargetPosition=[x, y, 0],
-            cameraUpVector=[0, 0, 1]
-        )
-
-        projection_matrix = p.computeProjectionMatrixFOV(
-            fov=60,
-            aspect=320 / 240,
-            nearVal=0.1,
-            farVal=100.0
-        )
-
-        width, height, rgb, _, _ = p.getCameraImage(
-            width=320,
-            height=240,
-            viewMatrix=view_matrix,
-            projectionMatrix=projection_matrix,
-            renderer=p.ER_BULLET_HARDWARE_OPENGL
-        )
-
-        rgb_array = np.reshape(rgb, (height, width, 4))[:, :, :3].astype(np.uint8)
-        return rgb_array
-
-    def _get_state(self):
-        """获取当前状态（车辆位置、速度和转向关节状态）"""
-        # 1. 获取车辆位置（x,y）
-        pos, _ = p.getBasePositionAndOrientation(self.car)
-        position = np.array(pos[:2])  # 只取x,y坐标
-
-        # 2. 获取车辆速度（x,y方向）
-        linear_vel, _ = p.getBaseVelocity(self.car)
-        velocity = np.array(linear_vel[:2])  # 只取x,y方向速度
-
-        # 3 获取小车的朝向：
-        pos, orn = p.getBasePositionAndOrientation(self.car)
-        euler = p.getEulerFromQuaternion(orn)
-        heading = euler[2]
-
-        # 4. 获取转向关节状态（前轮两个关节）
-        # 获取转向关节角度（前轮两个关节）
-        steering_angle1 = p.getJointState(self.car, 4)[0]  # 第一个转向关节
-        steering_angle2 = p.getJointState(self.car, 6)[0]  # 第二个转向关节
-
-        # 获取转向关节角速度
-        steering_vel1 = p.getJointState(self.car, 4)[1]  # 第一个转向关节角速度
-        steering_vel2 = p.getJointState(self.car, 6)[1]  # 第二个转向关节角速度
-
-        # 车周围四个方向的障碍物距离
-        radar_distance = np.array([0, 0, 0, 0])
-        for i, delta in enumerate( [(1,0), (0,1), (-1, 0), (0, -1)] ):
-            j = 1
-            for j in range(1, 15):
-                coord = (int(position[0]+delta[0]*j), int(position[1]+delta[1]*j) ) # x, y
-                if coord[0] < 0 or coord[0] > 14 or coord[1] < 0 or coord[1] > 14:
-                    break
-                if static_map[coord[1], coord[0] ] == 0:
-                    break
-            radar_distance[i] = j-1
-
-        '''if self.total_step % 1997 == 0:
-            print(f'{position} radar distance:{radar_distance}')'''
-
-
-
-
-        # 合并所有状态信息
-        state = np.concatenate([
-            position ,  # 车辆位置 (x,y)
-            velocity,  # 车辆速度 (vx,vy)
-            [heading],
-            [steering_angle1 ],  # 第一个转向关节角度
-            [steering_angle2 ],  # 第二个转向关节角度
-            [steering_vel1],  # 第一个转向关节角速度
-            [steering_vel2],  # 第二个转向关节角速度
-            np.array(self.finish_pos[0:2]) , # 终点位置
-            np.array(self.finish_pos[0:2] - position) , #终点的相对位置
-            radar_distance ,  #四个方向的障碍物距离
-        ], dtype=np.float32)
-
-        #抽样打印一下状态信息，以观察值的范围
-        if self.total_step % 7997 == 0:
-            print("state sample:", state)
-
-        return state
-
-    def _compute_reward(self, state):
-        """计算奖励"""
-        # 参考 bipedalwalker的设计，因为 bipedalwalker 这个task能够很好的收敛，所以参考它比较有信心
-
-        done = False
-        reward = 0
-
-        # 1. 检查是否撞墙
-        contact_points = p.getContactPoints(self.car)
-        if contact_points:
-            for point in contact_points:
-                if point[2] in self.walls:  # 检查是否与墙壁碰撞, point[2]:body unique id of body B
-                    reward =  -1 # 撞墙惩罚
-                    done = True
-                    #self.writer.add_scalar("steps/hitWall", 1, self.total_step)
-                    #print('hit wall')
-                    return reward, done
-
-        # 2. 检查是否到达终点 或者某个锚点
-        finish_distance = np.linalg.norm(state[:2] - np.array(self.finish_pos[:2]))
-
-
-        if finish_distance < 0.5:  # 接近终点 / 锚点
-            for i, anchor in enumerate(self.anchors):
-                if (self.finish_pos == anchor).all() :
-                    #修改对应锚点预设的失败记录，改为成功
-                    self.anchor_achieved_rec[i].pop()
-                    self.anchor_achieved_rec[i].append(1)
-                    if random.random() < 0.1: print(f'anchor achieve suc rate:{[sum(q) / (len(q) + 1e-8) for q in self.anchor_achieved_rec]}')
-                    if i == len(self.anchors)-1: #达到了最后一个锚点，也就是回合终点
-                        reward = +10  # 到达终点奖励
-                        done = True
-                        #self.writer.add_scalar("steps/reachGoal", 1, self.total_step)
-                        print('goal')
-                        return  reward, done
-                    else:
-                        reward = +3 # 到达中途锚点的奖励
-                        print(f'reach anchor {self.finish_pos}, goto next {self.anchors[i+1]}')
-                        self.finish_pos = self.anchors[i+1]
-                        return reward, done
-
-        else:
-            #prev_distance = np.linalg.norm(self.prev_state[:2] - np.array(self.finish_pos[:2]))
-            #reward = prev_distance - finish_distance
-            # reward = -0.01 * finish_distance  #这种方式不行
-            reward = 0.1 / (finish_distance+1e-8)-0.001
-
-
-
-
-        return reward, done
-
-    def render(self, mode='human'):
-        """渲染环境"""
-        pass  # PyBullet会自动处理渲染
-
-    def close(self):
-        """关闭环境"""
-        p.disconnect()
-
-```
-
-SB3也支持自定义的特征提取层：
-
-```python
-import datetime
-from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize, VecMonitor, SubprocVecEnv
-from stable_baselines3.common.env_checker import check_env
-from racecar_env import RaceCarEnv
-from stable_baselines3 import PPO, SAC
-from torch.utils.tensorboard import SummaryWriter
-
-from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
-import torch as th
-import torch.nn as nn
-import gym
-
-class CustomCombinedExtractor(BaseFeaturesExtractor):
-    def __init__(self, observation_space: gym.spaces.Dict):
-        # 你必须计算拼接后特征的总维度
-        super().__init__(observation_space, features_dim=1)  # 占位，后面会改
-
-        # 假设 observation_space 是 Dict 类型
-        struct_dim = observation_space.spaces["structured"].shape[0]
-        map_shape = observation_space.spaces["map"].shape  # (C, H, W)
-
-        # 对结构化数据的 FFN
-        self.struct_net = nn.Sequential(
-            nn.Linear(struct_dim, 128),
-            nn.ReLU(),
-            nn.Linear(128, 128),
-            nn.ReLU()
-        )
-
-        # 对地图数据的 CNN
-        self.map_net = nn.Sequential(
-            nn.Conv2d(map_shape[0], 16, kernel_size=3, stride=2),
-            nn.ReLU(),
-            nn.Conv2d(16, 32, kernel_size=3, stride=2),
-            nn.ReLU(),
-            nn.Conv2d(32, 64, kernel_size=3, stride=1),
-            nn.ReLU(),
-            nn.Flatten()
-        )
-
-        # 前向推理一遍 map_net，确定输出维度
-        with th.no_grad():
-            dummy_input = th.as_tensor(observation_space.spaces["map"].sample()[None]).float()
-            map_feat_dim = self.map_net(dummy_input).shape[1]
-        print(f"map_feat_dim={map_feat_dim}")
-        #self._features_dim = 64 + map_feat_dim  # FFN输出 + CNN输出
-        self._features_dim = 128
-
-    def forward(self, observations: dict) -> th.Tensor:
-        struct_feat = self.struct_net(observations["structured"])
-        #map_feat = self.map_net(observations["map"])
-        #return th.cat([struct_feat, map_feat], dim=1)
-        return struct_feat
-
-#writer = SummaryWriter(log_dir=f"logs/RaceCarEnv_{datetime.datetime.now().strftime('%y%m%d_%H%M%S')}")
-start_steps = 100_000
-preload_model = f"ckpt/model_{start_steps}"
-preload_model = None
-# 创建环境的工厂函数
-def make_env( rank):
-    def _init():
-        env = RaceCarEnv()
-        #env.seed(42 + rank)  # 每个环境不同的随机种子
-        return env
-    return _init
-
-if __name__ == "__main__":
-
-    num_envs = 8
-
-    # 创建多个环境实例
-    env = [make_env( i) for i in range(num_envs)]
-    env = SubprocVecEnv(env)
-    env = VecMonitor(env)
-    env = VecNormalize(env, norm_obs=True, norm_reward=False)
-
-    policy_kwargs = dict(
-        features_extractor_class=CustomCombinedExtractor,
-    )
-
-
-    if preload_model:
-        model = PPO.load(preload_model,       env, verbose=1, tensorboard_log=f"logs/",  ent_coef=0)
-        print(f'preload ckpt {preload_model} successfully')
-    else:
-        model = PPO("MultiInputPolicy", env, verbose=1, tensorboard_log=f"logs/", policy_kwargs=policy_kwargs, ent_coef=0 )
-
-    # 3. 训练10,000步
-    for i in range(start_steps // 100_000, 150):
-        model.learn(total_timesteps=100_000, reset_num_timesteps=False, tb_log_name="PPO")
-        model.save(f"ckpt/model_{100_000 * i}")
-
-    # 4. 测试训练结果
-    '''obs, _ = env.reset()
-    for _ in range(100):
-        action, _ = model.predict(obs)
-        obs, reward, done, _, _ = env.step(action)
-        if done:
-            break'''
-    env.close()
-```
-
-##### 2.5.4 用PPO只控制油门可以成功
+#####  用PPO只控制油门可以成功
 
 一年以后回来重做这个任务，这时候codex变得更强大了。可以成功，详细代码在[这里](https://github.com/bisonliao/AI_games/tree/main/racecar)。
 
